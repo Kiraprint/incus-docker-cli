@@ -77,6 +77,31 @@ sudo ./install.sh --config my.json      # сразу со своим конфи�
 - **`exec` не поддерживается**: это фактически root в чужом контейнере.
   Для отладки стека есть `compose logs`.
 
+## Проверено на реальном проекте
+
+12-сервисный стек (Postgres, Qdrant, Redis, FastAPI-api, UI, ML-воркеры,
+три собственных образа) поднимается одной командой изнутри агентского
+контейнера, без правок в compose-файлах:
+
+```bash
+docker compose -f infra/docker-compose.yml up -d   # 7/7 сервисов Running
+docker ps
+docker logs api                                    # миграции Alembic прошли
+curl localhost:8090                                # UI → 200
+```
+
+Что для этого понадобилось (всё уже в брокере):
+
+- `container_name: <service>` вписывается автоматически — иначе инстансы
+  называются `<service>-1` и DNS сети Incus не отвечает на имя сервиса;
+- упавшие на старте сервисы поднимаются повторно после того, как поднялись
+  зависимости (эмуляция `restart: unless-stopped` + `depends_on`);
+- `raw.lxc` от incus-compose снимается перед стартом.
+
+Чего пока нет: `depends_on: condition: service_healthy` не ждёт healthcheck
+(сайдкар ic-healthd несовместим с LXC 6), поэтому порядок обеспечивается
+повторным стартом.
+
 ## Результаты
 
 Дифференциальный прогон на Debian 13 + Incus 7.0.2 (7 групп, 67 проверок):
