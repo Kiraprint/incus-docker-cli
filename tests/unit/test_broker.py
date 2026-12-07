@@ -191,6 +191,33 @@ class TestFlattenCommands(unittest.TestCase):
         self.assertEqual(base64.b64decode(b64).decode().strip(), "echo X")
 
 
+class TestContainerNames(unittest.TestCase):
+    """Имена инстансов = имена сервисов, иначе DNS стека не работает."""
+
+    def test_added_for_each_service(self):
+        src = "services:\n  api:\n    image: x\n  db:\n    image: y\n"
+        out = broker.add_container_names(src)
+        self.assertIn("container_name: api", out)
+        self.assertIn("container_name: db", out)
+
+    def test_existing_container_name_kept(self):
+        src = "services:\n  api:\n    container_name: fixed\n    image: x\n"
+        out = broker.add_container_names(src)
+        self.assertIn("container_name: fixed", out)
+        self.assertNotIn("container_name: api", out)
+
+    def test_top_level_keys_untouched(self):
+        src = ("services:\n  api:\n    image: x\nvolumes:\n  data:\n")
+        out = broker.add_container_names(src)
+        self.assertNotIn("container_name: data", out)
+        self.assertNotIn("container_name: volumes", out)
+
+    def test_indent_preserved(self):
+        src = "services:\n  api:\n    image: x\n"
+        out = broker.add_container_names(src)
+        self.assertIn("    container_name: api", out)
+
+
 class TestScrub(unittest.TestCase):
     def test_drops_incus_compose_noise(self):
         text = ("ensure instance web-1: done\n"

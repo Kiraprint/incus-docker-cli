@@ -20,8 +20,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 from incus_docker import broker  # noqa: E402
 
 INSTANCES = [
-    {"name": "web-1", "status": "Running", "config": {"image.description": "nginx"}},
-    {"name": "db-1", "status": "Stopped", "config": {"image.description": "alpine"}},
+    {"name": "web-1", "status": "Running", "config": {"image.description": "nginx"},
+     "state": {"network": {"eth0": {"addresses": [
+         {"family": "inet", "address": "10.10.10.5", "scope": "global"}]}}}},
+    {"name": "db-1", "status": "Stopped", "config": {"image.description": "alpine"},
+     "state": {"network": {}}},
 ]
 IMAGES = [{
     "fingerprint": "abcdef0123456789",
@@ -42,6 +45,7 @@ class FakeProc:
 
 
 CALLS = []
+POOL = ""
 
 
 def fake_run(args, **kw):
@@ -62,11 +66,15 @@ def fake_run(args, **kw):
         for inst in INSTANCES:
             if inst["name"] in a and csv:
                 return FakeProc(inst["name"] + "\n")
+        if csv and any(x in ("n,s", "s", "n,status", "name,status") for x in a):
+            return FakeProc("web-1,Running\ndb-1,Stopped\n")
         if csv and "all" not in a and a[-1] in ("n", "name"):
             return FakeProc("\n".join(i["name"] for i in INSTANCES) + "\n")
         if csv:
             return FakeProc("\n".join(i["name"] for i in INSTANCES) + "\n")
         return FakeProc(json.dumps(INSTANCES))
+    if "storage" in a and "get" in a:
+        return FakeProc(POOL)
     if "console" in a:
         return FakeProc("nginx started\nlistening on 80\n")
     if "incus-compose" in joined or "incus-compose" in a[0]:
@@ -86,6 +94,13 @@ class ServerCase(unittest.TestCase):
 
         broker.CONFIG = dict(broker.DEFAULTS)
         broker.CONFIG.update({"workspace_root": cls.tmp, "image_prefix": "omp-"})
+        global POOL
+        POOL = os.path.join(cls.tmp, "pool")
+        for inst in ("web-1", "db-1"):
+            d = os.path.join(POOL, "containers", f"user-kir_{inst}", "network")
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, "hosts"), "w") as f:
+                f.write("127.0.0.1\tlocalhost\n")
         broker.subprocess.run = fake_run
 
         cls.sock = socket.socket()
@@ -289,6 +304,40 @@ class TestRunConflicts(ServerCase):
         self.assertIn("already in use", body["stderr"])
 
 
+class TestHostsAndRestart(ServerCase):
+    """DNS стека: entries пишутся и в остановленные инстансы, а упавшие
+    поднимаются повторно — иначе api падает на резолве postgres."""
+
+    def _hosts(self, inst):
+        with open(os.path.join(POOL, "containers", f"user-kir_{inst}",
+                               "network", "hosts")) as f:
+            return f.read()
+
+    def test_compose_up_writes_hosts_everywhere(self):
+        path = os.path.join(self.tmp, "kir", "compose.yaml")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write("services: {}\n")
+        CALLS.clear()
+        self.post("/compose/up", {"file": "/workspace/compose.yaml"})
+        for inst in ("web-1", "db-1"):
+            text = self._hosts(inst)
+            self.assertIn("# omp-compose-hosts", text, inst)
+            self.assertIn("10.10.10.5", text, inst)
+            self.assertIn("web", text, inst)
+
+    def test_stopped_instance_restarted(self):
+        path = os.path.join(self.tmp, "kir", "compose.yaml")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write("services: {}\n")
+        CALLS.clear()
+        self.post("/compose/up", {"file": "/workspace/compose.yaml"})
+        joined = [" ".join(c) for c in CALLS]
+        self.assertTrue(any(c.startswith("incus start db-1") for c in joined),
+                        f"db-1 не поднят: {joined}")
+
+
 class TestComposeArgs(ServerCase):
     def test_down_does_not_delete_project(self):
         CALLS.clear()
@@ -303,14 +352,16 @@ class TestComposeArgs(ServerCase):
 
 
 class TestCompose(ServerCase):
-    def test_compose_up_scrubs_noise(self):
+    def test_compose_up_hides_noise_on_success(self):
+        # при успехе вывод пустой — агент не должен видеть incus-обвязку
         path = os.path.join(self.tmp, "kir", "compose.yaml")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w") as f:
             f.write("services: {}\n")
         code, body = self.post("/compose/up", {"file": "/workspace/compose.yaml"})
         self.assertEqual(code, 200)
+        self.assertEqual(body["stdout"].strip(), "")
         self.assertNotIn("ensure instance", body["stdout"])
-        self.assertIn("Container web-1 Started", body["stdout"])
 
     def test_compose_logs_uses_console(self):
         path = os.path.join(self.tmp, "kir", "compose.yaml")

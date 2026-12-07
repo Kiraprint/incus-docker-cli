@@ -151,23 +151,46 @@ for r in rows:
     print("   ".join(v.ljust(w[k]) for k, v in enumerate(r)).rstrip())
 ' ;;
   compose|compose-*)
+    # docker compose [-f FILE] [--env-file F] [-p NAME] [--profile P] <действие>
+    CFILE=""; CDIR=""; PROFILES=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -f|--file) CFILE="$2"; shift 2 ;;
+        -f=*|--file=*) CFILE="${1#*=}"; shift ;;
+        --project-directory) CDIR="$2"; shift 2 ;;
+        --project-directory=*) CDIR="${1#*=}"; shift ;;
+        --profile) PROFILES="$PROFILES $2"; shift 2 ;;
+        --profile=*) PROFILES="$PROFILES ${1#*=}"; shift ;;
+        --env-file|--env-file=*|-p|--project-name|--project-name=*|--ansi|--ansi=*)
+          case "$1" in *=*) shift ;; *) shift 2 ;; esac ;;
+        --parallel|--progress|--dry-run) shift ;;
+        *) break ;;
+      esac
+    done
+    [ -n "$CDIR" ] && { cd "$CDIR" || die "нет каталога $CDIR"; }
     sub="${1:-}"; shift || true
+    if [ -n "$CFILE" ]; then
+      f="$CFILE"
+    else
+      f=$(find_compose) || die "нет compose.yaml в $PWD"
+    fi
+    case "$f" in /*) ;; *) f="$PWD/$f" ;; esac
+    [ -f "$f" ] || die "нет файла $f"
     case "$sub" in
       up)
-        f=$(find_compose) || die "нет compose.yaml в $PWD"
-        json=$(api POST /compose/up "$(python3 -c 'import json,sys;print(json.dumps({"file":sys.argv[1]}))' "$f")") \
+        json=$(api POST /compose/up "$(python3 -c 'import json,sys
+print(json.dumps({"file": sys.argv[1],
+                  "profiles": [p for p in sys.argv[2].split() if p]}))' "$f" "$PROFILES")") \
           || die "брокер недоступен"
         echo "$json" | print_result ;;
       down)
-        f=$(find_compose) || die "нет compose.yaml в $PWD"
         api POST /compose/down "$(python3 -c 'import json,sys;print(json.dumps({"file":sys.argv[1]}))' "$f")" | print_result ;;
       ps)
-        f=$(find_compose) || die "нет compose.yaml в $PWD"
         api POST /compose/ps "$(python3 -c 'import json,sys;print(json.dumps({"file":sys.argv[1]}))' "$f")" | print_result ;;
       logs)
-        f=$(find_compose) || die "нет compose.yaml в $PWD"
         svc="${1:-}"; [ "${svc:0:1}" = "-" ] && svc=""
         api POST /compose/logs "$(python3 -c 'import json,sys;print(json.dumps({"file":sys.argv[1],"service":sys.argv[2] if len(sys.argv)>2 else ""}))' "$f" "$svc")" | print_result ;;
+      config) die "docker compose config пока не поддерживается" ;;
       *) die "docker compose: поддерживаются up|down|ps|logs. См. docker --help" ;;
     esac ;;
   run)

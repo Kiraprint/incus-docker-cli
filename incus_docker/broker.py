@@ -239,78 +239,107 @@ def service_name(instance_name: str) -> str:
     return re.sub(r"-\d+$", "", instance_name)
 
 
-def inject_hosts(proj: str):
+def inject_hosts(proj: str) -> dict:
     """DNS между сервисами стека через /etc/hosts.
 
-    Штатный ic-dns сайдкар не поднимается (несовместимость с LXC 6),
-    поэтому прописываем имена сервисов в hosts каждого инстанса.
-    Docker compose даёт сервисам имена — здесь то же самое поведение,
-    агенту разницы не видно.
+    Штатный ic-dns не поднимается (несовместимость с LXC 6), поэтому имена
+    сервисов прописываются в hosts каждого инстанса. Важно: файл hosts —
+    bind-mount с хоста, поэтому писать можно и в остановленный инстанс:
+    его приложение получит имена уже при следующем старте.
     """
     r = subprocess.run(["incus", "list", "-f", "json", "--project", proj],
                        capture_output=True, text=True, timeout=60)
     try:
         items = json.loads(r.stdout or "[]")
     except Exception:
-        return
+        return {}
 
-    entries = {}  # name -> ip (только инстансы стека, без сайдкаров)
+    entries, targets = {}, []
     for it in items:
         name = it.get("name", "")
-        st = (it.get("status") or "").lower()
-        if name.startswith("ic-") or st != "running":
+        if not name or name.startswith("ic-"):
             continue
+        targets.append(name)
         net = (it.get("state") or {}).get("network") or {}
-        ips = []
         for iface in net.values():
             for a in (iface.get("addresses") or []):
                 if a.get("family") != "inet":
                     continue
                 addr = a.get("address", "")
-                if addr.startswith("127."):
+                if not addr or addr.startswith("127."):
                     continue
-                ips.append(addr)
-        if ips:
-            entries[name] = ips[0]
+                entries.setdefault(name, addr)
 
-    if not entries:
-        return
+    if not entries or not targets:
+        return entries
 
-    # /etc/hosts — read-only bind-mount внутри инстанса, правим хостовый файл:
-    #   <pool>/containers/<project>_<instance>/network/hosts
     pool = subprocess.run(["incus", "storage", "get", "default", "source"],
                           capture_output=True, text=True, timeout=30).stdout.strip()
     if not pool:
         log("  hosts: не удалось определить путь пула")
-        return
+        return entries
 
-    for target in entries:
-        lines = []
-        for name, ip in entries.items():
-            if name == target:
-                continue
-            svc = service_name(name)
-            lines.append(f"{ip}\t{svc}\t{name}")
-        if not lines:
+    block = ["# omp-compose-hosts"]
+    for name, ip in sorted(entries.items()):
+        block.append(f"{ip}\t{service_name(name)} {name}")
+    block.append("# end omp-compose-hosts")
+    payload = "\n".join(block)
+
+    written, changed = 0, 0
+    for target in targets:
+        path = os.path.join(pool, "containers", f"{proj}_{target}", "network", "hosts")
+        if not os.path.exists(path):
             continue
-        hf = f"{pool}/containers/{proj}_{target}/network/hosts"
         try:
-            with open(hf) as f:
+            with open(path) as f:
                 cur = f.read()
-        except FileNotFoundError:
-            log(f"  hosts: нет файла {hf}")
+        except OSError:
             continue
-        # убираем прежний блок и дописываем свежий
-        cur = re.sub(r"# omp-compose-hosts.*?# end omp-compose-hosts\n?", "", cur, flags=re.S)
-        if not cur.endswith("\n"):
-            cur += "\n"
-        cur += "# omp-compose-hosts\n" + "\n".join(lines) + "\n# end omp-compose-hosts\n"
-        try:
-            with open(hf, "w") as f:
-                f.write(cur)
-        except PermissionError as e:
-            log(f"  hosts: {hf}: {e}")
-    log(f"  hosts: {len(entries)} сервисов прописано")
+        base = re.sub(r"# omp-compose-hosts.*?# end omp-compose-hosts\n?",
+                      "", cur, flags=re.S).rstrip("\n")
+        new_text = (base + "\n" if base else "") + payload + "\n"
+        if new_text != cur:
+            try:
+                with open(path, "w") as f:
+                    f.write(new_text)
+                changed += 1
+            except OSError as e:
+                log(f"  hosts: {target}: {e}")
+                continue
+        written += 1
+    log(f"  hosts: {len(entries)} сервисов → {written} инстансов (обновлено {changed})")
+    return entries
+
+
+def start_stopped(proj: str) -> list:
+    """Повторный старт упавших инстансов (аналог restart: unless-stopped)."""
+    r = subprocess.run(["incus", "list", "-f", "json", "--project", proj],
+                       capture_output=True, text=True, timeout=60)
+    try:
+        items = json.loads(r.stdout or "[]")
+    except Exception:
+        return []
+    started = []
+    for it in items:
+        name = it.get("name", "")
+        if not name or name.startswith("ic-"):
+            continue
+        if (it.get("status") or "").lower() == "running":
+            continue
+        # защита: incus-compose мог оставить raw.lxc (несовместим с LXC 6),
+        # из-за которого старт падает с "Failed to load config file"
+        cfg = subprocess.run(["incus", "config", "show", name, "--project", proj],
+                             capture_output=True, text=True, timeout=30)
+        if "lxc.environment.hooks" in cfg.stdout:
+            subprocess.run(["incus", "config", "unset", name, "raw.lxc",
+                            "--project", proj], capture_output=True, timeout=30)
+        rr = subprocess.run(["incus", "start", name, "--project", proj],
+                            capture_output=True, text=True, timeout=180)
+        if rr.returncode == 0:
+            started.append(name)
+            log(f"  {name}: поднят повторно")
+    return started
+
 
 
 DOCKER_LOG = "/var/log/docker.log"
@@ -943,6 +972,56 @@ def flatten_multiline_commands(text: str) -> str:
     return "\n".join(out)
 
 
+def add_container_names(text: str) -> str:
+    """Проставляет container_name: <service> каждому сервису.
+
+    Зачем: Incus раздаёт DNS по имени инстанса, а incus-compose называет
+    инстансы `<service>-1`. С container_name инстанс называется так же, как
+    сервис, и `postgres` резолвится штатным DNS сети — без правки /etc/hosts,
+    которую Incus всё равно перегенерирует при каждом старте.
+    """
+    lines = text.split("\n")
+    out, in_services, in_services_indent = [], False, None
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip())
+
+        if re.match(r"^services:\s*$", line):
+            in_services, in_services_indent = True, indent
+            out.append(line)
+            i += 1
+            continue
+        if in_services and stripped and indent <= in_services_indent:
+            in_services = False
+
+        # ключ сервиса: ровно на один уровень глубже services:
+        if in_services and indent == in_services_indent + 2 and \
+                re.match(r"^[A-Za-z0-9_.-]+:\s*$", stripped):
+            svc = stripped[:-1]
+            out.append(line)
+            # ищем container_name внутри блока сервиса
+            j, has_cn = i + 1, False
+            while j < len(lines):
+                cur = lines[j]
+                cur_stripped = cur.strip()
+                cur_indent = len(cur) - len(cur.lstrip())
+                if cur_stripped and cur_indent <= indent:
+                    break
+                if cur_stripped.startswith("container_name:"):
+                    has_cn = True
+                j += 1
+            if not has_cn:
+                out.append(" " * (indent + 2) + f"container_name: {svc}")
+            i += 1
+            continue
+
+        out.append(line)
+        i += 1
+    return "\n".join(out)
+
+
 def prepare_compose(user: str, path: str) -> str:
     """Готовит compose-файл к запуску: убирает многострочные команды.
     Возвращает путь к рабочему файлу (в том же каталоге — чтобы не сломать
@@ -952,9 +1031,8 @@ def prepare_compose(user: str, path: str) -> str:
             text = f.read()
     except OSError:
         return path
-    if "command:" not in text:
-        return path
-    new = flatten_multiline_commands(text)
+    new = add_container_names(text)
+    new = flatten_multiline_commands(new)
     if new == text:
         return path
     work = os.path.join(os.path.dirname(path), ".omp-compose-flat.yml")
@@ -979,7 +1057,13 @@ def run_incus_compose(user: str, args, cwd: str, timeout=TIMEOUT_DEFAULT):
     if "up" in args:
         running = fix_raw_lxc(proj)
         if running:
-            inject_hosts(proj)
+            # hosts пишем до повторного старта упавших сервисов, иначе api
+            # падает на резолве postgres при первом же запуске
+            for _round in range(3):
+                inject_hosts(proj)
+                if not start_stopped(proj):
+                    break
+                time.sleep(3)
             ports = collect_ports(proj)
             if ports:
                 publish_into_agent(user, ports)
