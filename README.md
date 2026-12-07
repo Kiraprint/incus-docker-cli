@@ -25,10 +25,11 @@
 | `docker ps`, `images`, `logs`, `version`, `--version`, `--help` | ✅ |
 | `docker run [-d] [--rm] [--name] [-p] [-e] [-v] [-w] [--entrypoint] IMAGE [CMD]` | ✅ |
 | `docker rm [-f]` | ✅ |
+| `docker exec [-e K=V] [-w DIR] [-u USER] [-d] NAME CMD` | ✅ |
 | `docker pull`, `docker build -t` | ✅ |
 | `docker compose up`, `down`, `ps`, `logs` | ✅ |
 | DNS между сервисами стека (`curl http://web/`) | ✅ |
-| `exec`, `push`, `login`, `inspect`, `start`, `stop`, `restart`, `build` без Dockerfile-контекста | ❌ говорит прямо |
+| `push`, `login`, `inspect`, `start`, `stop`, `restart` | ❌ говорит прямо |
 
 ## Установка
 
@@ -76,6 +77,43 @@ sudo ./install.sh --config my.json      # сразу со своим конфи�
   оборачивает их в `sh -c "echo <base64> | base64 -d | sh"`.
 - **`exec` не поддерживается**: это фактически root в чужом контейнере.
   Для отладки стека есть `compose logs`.
+
+## Здоровье сервисов и профили
+
+`depends_on: condition: service_healthy` соблюдается: брокер сам разбирает
+`healthcheck` (формы `CMD-SHELL` и `CMD`) и не запускает зависимый сервис,
+пока проверка зависимости не пройдёт. Сайдкар `ic-healthd` при этом не нужен.
+
+Сервисы выключенных профилей не ждутся: `--profile` пробрасывается в
+incus-compose, а в плане готовности остаются только созданные инстансы.
+
+## GPU
+
+Проброс — обычное устройство Incus, брокер добавляет его сам, если сервис
+объявляет потребность в GPU одним из способов:
+
+```yaml
+services:
+  ml:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia       # или amd
+              count: 1
+              capabilities: [gpu]
+```
+
+```yaml
+services:
+  ml:
+    x-incus:
+      gpu: 1                       # 1 = одно устройство
+```
+
+Внутри инстанса появляются `/dev/dri/card0` и `/dev/dri/renderD128`
+(на NVIDIA — `/dev/nvidia*`); для ROCm нужен ещё `/dev/kfd` — его пробрасывает
+тот же device `gpu`, если драйвер на хосте его создал.
 
 ## Проверено на реальном проекте
 
