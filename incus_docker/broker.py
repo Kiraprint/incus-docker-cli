@@ -55,6 +55,7 @@ DEFAULTS = {
     "pool": "default",
     "network": "agentbr0",
     "incus_compose": "/usr/local/bin/incus-compose",
+    "compose_timeout": 1800,
     "project_limits": {"cpu": "4", "memory": "4GiB", "processes": "1000"},
     "users": {},
     "users_file": None,
@@ -1211,7 +1212,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(200, {"code": 0, "stdout": body_txt[-40000:], "stderr": ""})
                 else:
                     return self._json(400, {"error": f"unknown action {action}"})
-                code, out, err = run_incus_compose(self.user, args, cwd)
+                tmo = CONFIG.get("compose_timeout") if action == "up" else TIMEOUT_DEFAULT
+                code, out, err = run_incus_compose(self.user, args, cwd, timeout=tmo or 1800)
                 out = scrub(out)
                 err = scrub(err)
                 return self._json(200 if code == 0 else 500,

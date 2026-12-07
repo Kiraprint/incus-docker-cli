@@ -31,9 +31,9 @@ api() { # $1=method $2=path [$3=json]
   fi
   need_curl
   if [ -n "$d" ]; then
-    curl -sS -m 600 -X "$m" -H 'Content-Type: application/json' -d "$d" "$API$p"
+    curl -sS -m "${API_TIMEOUT:-1800}" -X "$m" -H 'Content-Type: application/json' -d "$d" "$API$p"
   else
-    curl -sS -m 600 -X "$m" "$API$p"
+    curl -sS -m "${API_TIMEOUT:-1800}" -X "$m" "$API$p"
   fi
 }
 
