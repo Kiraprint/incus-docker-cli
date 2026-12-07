@@ -77,8 +77,8 @@ except Exception:
     print("docker: не удалось разобрать ответ брокера", file=sys.stderr); sys.exit(1)
 if d.get("containers") is not None:
     c = d["containers"]
-    if not c: print("(пусто)"); sys.exit(0)
     print(f"{'CONTAINER ID':14} {'IMAGE':28} {'STATUS':12} NAMES")
+    if not c: sys.exit(0)
     for x in c:
         print(f"{str(x.get('id', x['name']))[:14]:14} {str(x.get('image',''))[:28]:28} "
               f"{str(x['status'])[:12]:12} {x['name']}")

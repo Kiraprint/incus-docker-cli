@@ -41,8 +41,14 @@ class FakeProc:
         self.returncode = rc
 
 
+CALLS = []
+
+
 def fake_run(args, **kw):
     a = [str(x) for x in args]
+    CALLS.append(a)
+    if "exec" in a and "true" not in a:
+        return FakeProc("", rc=3)
     joined = " ".join(a)
     csv = "-f" in a and "csv" in a
     if "image" in a and "list" in a:
@@ -189,6 +195,47 @@ class TestErrors(ServerCase):
         resp = conn.getresponse()
         self.assertIn(resp.status, (400, 500))
         conn.close()
+
+
+class TestLocalImageRun(ServerCase):
+    """docker run с локально собранным образом (алиас есть в проекте)."""
+
+    def setUp(self):
+        CALLS.clear()
+
+    def test_exit_code_propagated(self):
+        code, body = self.post("/run", {"image": "alpine:3.20", "name": "loc1",
+                                        "cmd": ["false"], "detach": False})
+        self.assertEqual(code, 500)          # docker run вернул бы 1
+        self.assertEqual(body["code"], 3)    # код от команды, не от инкуса
+
+    def test_no_console_noise_in_stdout(self):
+        code, body = self.post("/run", {"image": "alpine:3.20", "name": "loc2",
+                                        "cmd": ["echo", "hi"], "detach": False})
+        self.assertNotIn("openrc", body["stdout"])
+        self.assertNotIn("/dev/tty", body["stdout"])
+
+    def test_volume_becomes_disk_device(self):
+        os.makedirs(os.path.join(self.tmp, "kir", "vol"), exist_ok=True)
+        self.post("/run", {"image": "alpine:3.20", "name": "loc3", "detach": True,
+                           "volumes": [os.path.join(self.tmp, "kir", "vol") + ":/mnt"]})
+        joined = [" ".join(c) for c in CALLS]
+        self.assertTrue(any("vol-0" in j and "device" in j for j in joined),
+                        f"том не смонтирован: {joined}")
+
+    def test_volume_outside_workspace_rejected(self):
+        code, body = self.post("/run", {"image": "alpine:3.20", "name": "loc4",
+                                        "detach": True, "volumes": ["/etc:/host-etc"]})
+        self.assertEqual(code, 500)
+        self.assertIn("outside the user workspace", body["stderr"])
+
+
+class TestRunConflicts(ServerCase):
+    def test_duplicate_name_rejected(self):
+        # web-1 есть в фейковом списке инстансов
+        code, body = self.post("/run", {"image": "alpine:3.20", "name": "web"})
+        self.assertEqual(code, 409)
+        self.assertIn("already in use", body["stderr"])
 
 
 class TestCompose(ServerCase):

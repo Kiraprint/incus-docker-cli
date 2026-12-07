@@ -332,6 +332,13 @@ def scrub(text: str) -> str:
     return "\n".join(out)
 
 
+def instance_exists(proj: str, name: str) -> bool:
+    r = subprocess.run(["incus", "list", name, "--project", proj,
+                        "-f", "csv", "-c", "n"], capture_output=True, text=True, timeout=30)
+    names = [x.strip() for x in (r.stdout or "").split("\n") if x.strip()]
+    return name in names or f"{name}-1" in names
+
+
 def resolve_instance(proj: str, name: str) -> str:
     """docker --name web → реальное имя инстанса web-1.
     incus list делает нечёткий поиск и на 'web' отдаёт 'web-1', поэтому
@@ -660,16 +667,41 @@ def run_local_image(user: str, alias: str, spec: dict, svc: str):
         r = subprocess.run(st, capture_output=True, text=True, timeout=180)
         if r.returncode != 0 and "already exists" not in (r.stderr or ""):
             return 1, "", f"incus: {r.stderr.strip()}", name
+    # тома: -v host:container[:opts] → disk-устройство
+    for idx, vol in enumerate(spec.get("volumes") or []):
+        parts = str(vol).split(":")
+        if len(parts) < 2:
+            continue
+        host_path, cpath = parts[0], parts[1]
+        if host_path.startswith("/workspace"):
+            host_path = workspace_of(user) + host_path[len("/workspace"):]
+        real = os.path.realpath(host_path)
+        allowed = os.path.realpath(workspace_of(user))
+        if not (real == allowed or real.startswith(allowed + os.sep)):
+            subprocess.run(["incus", "delete", name, "--force", "--project", proj],
+                           capture_output=True, timeout=120)
+            return 1, "", (f"docker: Error response from daemon: mount denied: "
+                           f"the source path \"{host_path}\" is outside the user workspace\n"), name
+        subprocess.run(["incus", "config", "device", "add", name, f"vol-{idx}", "disk",
+                        f"source={real}", f"path={cpath}", "--project", proj],
+                       capture_output=True, text=True, timeout=60)
+
     # порты: наружу на хост + внутрь агента
     host_ports = []
     for p in (spec.get("ports") or []):
         try:
             hp, _, cp = str(p).partition(":")
             cp = cp or hp
-            subprocess.run(["incus", "config", "device", "add", name, f"proxy-tcp-{hp}",
-                            "proxy", f"connect=tcp:127.0.0.1:{cp}",
-                            f"listen=tcp:0.0.0.0:{hp}", "--project", proj],
-                           capture_output=True, timeout=60)
+            pr = subprocess.run(["incus", "config", "device", "add", name, f"proxy-tcp-{hp}",
+                                 "proxy", f"connect=tcp:127.0.0.1:{cp}",
+                                 f"listen=tcp:0.0.0.0:{hp}", "--project", proj],
+                                capture_output=True, text=True, timeout=60)
+            if pr.returncode != 0 and "already" in (pr.stderr or "").lower():
+                subprocess.run(["incus", "delete", name, "--force", "--project", proj],
+                               capture_output=True, timeout=120)
+                return 1, "", (f"docker: Error response from daemon: driver failed programming "
+                               f"external connectivity: Bind for 0.0.0.0:{hp} failed: "
+                               f"port is already allocated.\n"), name
             host_ports.append(int(hp))
         except Exception:
             pass
@@ -719,12 +751,15 @@ def run_local_image(user: str, alias: str, spec: dict, svc: str):
                                          "sh", "-c", f"exec {argv}"],
                                         capture_output=True, text=True, timeout=90)
                     out = (er.stdout or "") + (er.stderr or "")
-                    if out.strip():
-                        break
+                    spec["_exec_rc"] = er.returncode
+                    break
                 except subprocess.TimeoutExpired:
+                    # команда живёт (сервер) — это не ошибка, отдаём управление
+                    spec["_exec_timeout"] = True
                     out = ""
                     break
                 time.sleep(2)
+            spec["_exec_ran"] = True
     if host_ports:
         publish_into_agent(user, host_ports)
     return 0, out, "", name
@@ -946,11 +981,21 @@ class Handler(BaseHTTPRequestHandler):
                 name = spec.get("name") or ""
                 if name and not re.match(r"^[a-z0-9][a-z0-9_.-]*$", name):
                     return self._json(400, {"error": f"недопустимое имя: {name}"})
+                if name:
+                    proj0 = project_for(self.user)
+                    if instance_exists(proj0, name):
+                        return self._json(409, {
+                            "code": 1, "stdout": "",
+                            "stderr": ('docker: Error response from daemon: Conflict. '
+                                       f'The container name "/{name}" is already in use.\n'),
+                            "error": f'контейнер {name} уже существует'})
                 code, out, err, cname = run_one(self.user, spec)
+                # локальный образ: код возврата — от выполненной команды
+                if spec.get("_exec_ran") and not spec.get("_exec_timeout"):
+                    code = spec.get("_exec_rc", code)
                 logs = ""
-                if code == 0 and cname and not spec.get("detach") and not (out or "").strip():
-                    # docker run без -d печатает вывод контейнера — ждём
-                    # завершения (до минуты) и отдаём лог консоли.
+                if (code == 0 and cname and not spec.get("detach")
+                        and not spec.get("_exec_ran") and not (out or "").strip()):
                     proj = project_for(self.user)
                     for _ in range(30):
                         time.sleep(2)
@@ -963,9 +1008,10 @@ class Handler(BaseHTTPRequestHandler):
                                          "--show-log"], capture_output=True, text=True,
                                         timeout=60)
                     logs = (lr.stdout or "")[-20000:]
-                    if spec.get("rm"):
-                        subprocess.run(["incus", "delete", cname, "--force",
-                                        "--project", proj], capture_output=True, timeout=120)
+                if spec.get("rm") and cname and not spec.get("detach"):
+                    subprocess.run(["incus", "delete", cname, "--force",
+                                    "--project", project_for(self.user)],
+                                   capture_output=True, timeout=120)
                 return self._json(200 if code == 0 else 500,
                                   {"code": code, "stdout": (out + logs)[-40000:],
                                    "stderr": err[-4000:], "name": cname})

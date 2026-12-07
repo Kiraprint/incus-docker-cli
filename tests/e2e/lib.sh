@@ -9,7 +9,7 @@
 # Каталог tests/e2e и рабочие каталоги прогона. Всё — внутри репозитория:
 # брокер шима принимает compose-файлы только из workspace пользователя.
 E2E_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-E2E_WORK_DIR="$E2E_DIR/.work"
+E2E_WORK_DIR="${E2E_WORK_DIR:-$E2E_DIR/.work}"
 COMPOSE_DIR="$E2E_WORK_DIR/compose"
 
 # Счётчики по контракту: pass, fail, skip.
