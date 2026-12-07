@@ -879,6 +879,89 @@ def run_one(user: str, spec: dict):
     return code, out, err, cname
 
 
+def flatten_multiline_commands(text: str) -> str:
+    """Incus не принимает переводы строк в OCI-конфиге, а docker compose их
+    разрешает (`command: |` и список с блоком). Заменяем такие команды на
+    однострочную обёртку: sh -c "echo <base64> | base64 -d | sh".
+    """
+    import base64 as _b64
+    lines = text.split("\n")
+    out, i = [], 0
+    while i < len(lines):
+        line = lines[i]
+        indent = len(line) - len(line.lstrip())
+
+        # форма 1: command: |
+        m = re.match(r"^(\s*)command:\s*[|>]-?\s*$", line)
+        if m:
+            body, i = [], i + 1
+            while i < len(lines):
+                cur = lines[i]
+                cur_indent = len(cur) - len(cur.lstrip())
+                if cur.strip() and cur_indent <= indent:
+                    break
+                body.append(cur[indent + 2:] if len(cur) > indent + 2 else "")
+                i += 1
+            script = "\n".join(body).strip("\n")
+            b64 = _b64.b64encode(script.encode()).decode()
+            out.append(f"{m.group(1)}command: [\"sh\", \"-c\", "
+                       f"\"echo {b64} | base64 -d | sh\"]")
+            continue
+
+        # форма 2: command: <пусто> + список, где последний элемент — блок
+        if re.match(r"^\s*command:\s*$", line):
+            j, items, block = i + 1, [], None
+            while j < len(lines):
+                cur = lines[j]
+                cur_indent = len(cur) - len(cur.lstrip())
+                if cur.strip() and cur_indent <= indent:
+                    break
+                stripped = cur.strip()
+                if stripped in ("- |", "- |-", "- >"):
+                    body, j = [], j + 1
+                    while j < len(lines):
+                        b = lines[j]
+                        b_indent = len(b) - len(b.lstrip())
+                        if b.strip() and b_indent <= cur_indent:
+                            break
+                        body.append(b[cur_indent + 2:] if len(b) > cur_indent + 2 else "")
+                        j += 1
+                    block = "\n".join(body).strip("\n")
+                    continue
+                if stripped.startswith("- "):
+                    items.append(stripped[2:].strip().strip('"\''))
+                j += 1
+            if block is not None and items[:2] == ["sh", "-c"]:
+                b64 = _b64.b64encode(block.encode()).decode()
+                out.append(f"{' ' * indent}command: [\"sh\", \"-c\", "
+                           f"\"echo {b64} | base64 -d | sh\"]")
+                i = j
+                continue
+        out.append(line)
+        i += 1
+    return "\n".join(out)
+
+
+def prepare_compose(user: str, path: str) -> str:
+    """Готовит compose-файл к запуску: убирает многострочные команды.
+    Возвращает путь к рабочему файлу (в том же каталоге — чтобы не сломать
+    относительные тома)."""
+    try:
+        with open(path) as f:
+            text = f.read()
+    except OSError:
+        return path
+    if "command:" not in text:
+        return path
+    new = flatten_multiline_commands(text)
+    if new == text:
+        return path
+    work = os.path.join(os.path.dirname(path), ".omp-compose-flat.yml")
+    with open(work, "w") as f:
+        f.write(new)
+    return work
+
+
 def run_incus_compose(user: str, args, cwd: str, timeout=TIMEOUT_DEFAULT):
     proj = ensure_project(user)
     env = dict(os.environ)
@@ -1090,6 +1173,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(400, {"error": f"нет файла {f}"})
                 args = ["-f", f]
                 if action == "up":
+                    flat = prepare_compose(self.user, f)
+                    if flat != f:
+                        args = ["-f", flat]
                     args += ["up", "--detach", "--no-dns", "--no-healthd"]
                 elif action == "down":
                     # без --project: incus-compose понимает его как «удалить

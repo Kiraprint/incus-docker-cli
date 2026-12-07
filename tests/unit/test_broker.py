@@ -162,6 +162,35 @@ class TestSanitizePath(ConfigBase):
             broker.sanitize_path("kir", "/workspace/../../etc/passwd")
 
 
+class TestFlattenCommands(unittest.TestCase):
+    """Incus не принимает переводы строк в OCI-конфиге — многострочные
+    команды из compose превращаются в однострочную обёртку."""
+
+    def test_block_scalar(self):
+        src = ("services:\n  c:\n    command: |\n      echo one\n      echo two\n")
+        out = broker.flatten_multiline_commands(src)
+        self.assertIn('command: ["sh", "-c", "echo ', out)
+        self.assertNotIn("echo one\n", out)
+
+    def test_list_with_block(self):
+        src = ("services:\n  c:\n    command:\n      - sh\n      - -c\n"
+               "      - |\n        echo A\n    ports: [\"1:1\"]\n")
+        out = broker.flatten_multiline_commands(src)
+        self.assertIn('command: ["sh", "-c", "echo ', out)
+        self.assertIn("ports", out)   # соседние ключи не потеряны
+
+    def test_single_line_untouched(self):
+        src = 'services:\n  c:\n    command: ["echo", "hi"]\n'
+        self.assertEqual(broker.flatten_multiline_commands(src), src)
+
+    def test_script_is_preserved(self):
+        import base64
+        src = "services:\n  c:\n    command: |\n      echo X\n"
+        out = broker.flatten_multiline_commands(src)
+        b64 = out.split("echo ")[1].split(" |")[0]
+        self.assertEqual(base64.b64decode(b64).decode().strip(), "echo X")
+
+
 class TestScrub(unittest.TestCase):
     def test_drops_incus_compose_noise(self):
         text = ("ensure instance web-1: done\n"
