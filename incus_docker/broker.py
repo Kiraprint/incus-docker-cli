@@ -724,6 +724,10 @@ def run_local_image(user: str, alias: str, spec: dict, svc: str):
         except Exception:
             pass
     run = [str(x) for x in (entry + cmd)]
+    env_pairs = [f"{k}={v}" for k, v in (spec.get("env") or {}).items()]
+    if env_pairs and run:
+        # docker задаёт переменные окружения команде контейнера
+        run = ["env"] + env_pairs + run
     if spec.get("workdir"):
         run = ["sh", "-c", f"cd {shell_quote(str(spec['workdir']))} && exec " +
                " ".join(shell_quote(x) for x in run)]
@@ -1013,8 +1017,9 @@ class Handler(BaseHTTPRequestHandler):
                                     "--project", project_for(self.user)],
                                    capture_output=True, timeout=120)
                 return self._json(200 if code == 0 else 500,
-                                  {"code": code, "stdout": (out + logs)[-40000:],
-                                   "stderr": err[-4000:], "name": cname})
+                                  {"code": code,
+                                   "stdout": scrub(out + logs)[-40000:],
+                                   "stderr": scrub(err)[-4000:], "name": cname})
             if self.path.startswith("/compose/"):
                 action = self.path.rsplit("/", 1)[-1]
                 f = sanitize_path(self.user, body.get("file", ""))
@@ -1025,7 +1030,9 @@ class Handler(BaseHTTPRequestHandler):
                 if action == "up":
                     args += ["up", "--detach", "--no-dns", "--no-healthd"]
                 elif action == "down":
-                    args += ["down", "--project"]
+                    # без --project: incus-compose понимает его как «удалить
+                    # проект», а вместе с ним уходят образы юзера
+                    args += ["down"]
                 elif action == "ps":
                     args += ["ps"]
                 elif action == "logs":

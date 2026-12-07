@@ -215,6 +215,13 @@ class TestLocalImageRun(ServerCase):
         self.assertNotIn("openrc", body["stdout"])
         self.assertNotIn("/dev/tty", body["stdout"])
 
+    def test_env_passed_to_command(self):
+        CALLS.clear()
+        self.post("/run", {"image": "alpine:3.20", "name": "loc5", "detach": False,
+                           "env": {"FOO": "bar"}, "cmd": ["sh", "-c", "echo $FOO"]})
+        joined = " ".join(" ".join(c) for c in CALLS)
+        self.assertIn("FOO=bar", joined)
+
     def test_volume_becomes_disk_device(self):
         os.makedirs(os.path.join(self.tmp, "kir", "vol"), exist_ok=True)
         self.post("/run", {"image": "alpine:3.20", "name": "loc3", "detach": True,
@@ -236,6 +243,19 @@ class TestRunConflicts(ServerCase):
         code, body = self.post("/run", {"image": "alpine:3.20", "name": "web"})
         self.assertEqual(code, 409)
         self.assertIn("already in use", body["stderr"])
+
+
+class TestComposeArgs(ServerCase):
+    def test_down_does_not_delete_project(self):
+        CALLS.clear()
+        path = os.path.join(self.tmp, "kir", "compose.yaml")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write("services: {}\n")
+        self.post("/compose/down", {"file": "/workspace/compose.yaml"})
+        joined = [" ".join(c) for c in CALLS]
+        self.assertFalse(any("down --project" in j for j in joined),
+                         f"down удалит проект: {joined}")
 
 
 class TestCompose(ServerCase):

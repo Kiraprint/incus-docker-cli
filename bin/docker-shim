@@ -31,9 +31,9 @@ api() { # $1=method $2=path [$3=json]
   fi
   need_curl
   if [ -n "$d" ]; then
-    curl -fsS -m 600 -X "$m" -H 'Content-Type: application/json' -d "$d" "$API$p"
+    curl -sS -m 600 -X "$m" -H 'Content-Type: application/json' -d "$d" "$API$p"
   else
-    curl -fsS -m 600 -X "$m" "$API$p"
+    curl -sS -m 600 -X "$m" "$API$p"
   fi
 }
 
@@ -227,19 +227,29 @@ spec = {"image": img, "name": name, "detach": _os.environ.get("DETACH") == "1",
 print(json.dumps(spec))
 PYR
 )
-    resp=$(api POST /run "$payload") || die "не удалось запустить контейнер"
-    if [ "$detach" = "1" ]; then
-      outname=$(printf '%s' "$resp" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("name",""))' 2>/dev/null)
-      # -d: echo имени как docker
-      if [ -n "$cname" ]; then echo "$cname"; elif [ -n "$outname" ]; then echo "${outname%-1}"; fi
-    else
-      # без -d: вывод контейнера
-      printf '%s' "$resp" | python3 -c 'import json,sys
-d=json.load(sys.stdin); s=(d.get("stdout") or "").strip()
-print(s) if s else None
-if d.get("code"): print(d.get("stderr") or "", file=sys.stderr); sys.exit(1)'
-    fi
-    exit 0 ;;
+    resp=$(api POST /run "$payload") || die "не удалось отправить запрос брокеру"
+    # один разбор ответа: код возврата, ошибка, имя (для -d) или вывод команды
+    printf '%s' "$resp" | DETACH="$detach" CNAME="$cname" python3 -c '
+import json, os, sys
+d = json.load(sys.stdin)
+code = int(d.get("code") or 0)
+if code:
+    err = (d.get("stderr") or "").strip()
+    if err:
+        print(err, file=sys.stderr)
+    sys.exit(code)
+if os.environ.get("DETACH") == "1":
+    name = os.environ.get("CNAME") or (d.get("name") or "")
+    if name.endswith("-1"):
+        name = name[:-2]
+    if name:
+        print(name)
+else:
+    out = (d.get("stdout") or "").rstrip("\n")
+    if out:
+        print(out)
+'
+    exit $? ;;
   rm)
     force=0; target=""
     for a in "$@"; do case "$a" in -f|--force) force=1 ;; *) target="$a" ;; esac; done
