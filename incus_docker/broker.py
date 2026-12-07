@@ -312,6 +312,23 @@ def inject_hosts(proj: str):
     log(f"  hosts: {len(entries)} сервисов прописано")
 
 
+DOCKER_LOG = "/var/log/docker.log"
+
+CONSOLE_NOISE = ("can't open /dev/tty", "can't run '/sbin/openrc'",
+                 "can't run '/sbin/init'", "Welcome to Alpine")
+
+
+def scrub_console(text: str) -> str:
+    """Убирает из консольного лога строки init-обвязки контейнера."""
+    out = []
+    for line in (text or "").split("\n"):
+        low = line.strip().lower()
+        if any(noise.lower() in low for noise in CONSOLE_NOISE):
+            continue
+        out.append(line)
+    return "\n".join(out)
+
+
 def scrub(text: str) -> str:
     """Убираем из вывода incus-compose служебные строки про инстансы/сети,
     чтобы агент не видел подложку."""
@@ -330,6 +347,31 @@ def scrub(text: str) -> str:
             continue
         out.append(line)
     return "\n".join(out)
+
+
+def parse_port_spec(spec: str):
+    """[ip:]host:container → (host_port, container_port)."""
+    parts = str(spec).rsplit(":", 2)
+    if len(parts) == 3:
+        _ip, hp, cp = parts
+    elif len(parts) == 2:
+        hp, cp = parts
+    else:
+        hp = cp = parts[0]
+    return int(hp), int(cp or hp)
+
+
+def port_is_free(port: int) -> bool:
+    import socket as _socket
+    s = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    s.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 0)
+    try:
+        s.bind(("0.0.0.0", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
 
 
 def instance_exists(proj: str, name: str) -> bool:
@@ -690,8 +732,14 @@ def run_local_image(user: str, alias: str, spec: dict, svc: str):
     host_ports = []
     for p in (spec.get("ports") or []):
         try:
-            hp, _, cp = str(p).partition(":")
-            cp = cp or hp
+            parts = str(p).rsplit(":", 2)
+            if len(parts) == 3:
+                _ip, hp, cp = parts
+            elif len(parts) == 2:
+                hp, cp = parts
+            else:
+                hp = cp = parts[0]
+            hp, cp = hp.strip(), (cp or hp).strip()
             pr = subprocess.run(["incus", "config", "device", "add", name, f"proxy-tcp-{hp}",
                                  "proxy", f"connect=tcp:127.0.0.1:{cp}",
                                  f"listen=tcp:0.0.0.0:{hp}", "--project", proj],
@@ -724,45 +772,38 @@ def run_local_image(user: str, alias: str, spec: dict, svc: str):
         except Exception:
             pass
     run = [str(x) for x in (entry + cmd)]
-    env_pairs = [f"{k}={v}" for k, v in (spec.get("env") or {}).items()]
-    if env_pairs and run:
-        # docker задаёт переменные окружения команде контейнера
-        run = ["env"] + env_pairs + run
-    if spec.get("workdir"):
-        run = ["sh", "-c", f"cd {shell_quote(str(spec['workdir']))} && exec " +
-               " ".join(shell_quote(x) for x in run)]
     out = ""
     if run:
-        # ждём, пока инстанс реально поднимется (init в alpine стартует ~2-4 с)
         for _ in range(15):
             chk = subprocess.run(["incus", "exec", name, "--project", proj, "--",
                                   "true"], capture_output=True, timeout=20)
             if chk.returncode == 0:
                 break
             time.sleep(1)
-        argv = " ".join(shell_quote(x) for x in run)
+        exec_args = ["incus", "exec", name, "--project", proj]
+        if spec.get("workdir"):
+            exec_args += ["--cwd", str(spec["workdir"])]
+        for k, v in (spec.get("env") or {}).items():
+            exec_args += ["--env", f"{k}={v}"]
+        exec_args += ["--"] + run
         if spec.get("detach"):
-            # -d: фон + контейнер продолжает жить
+            # -d: команда живёт в фоне, а её вывод пишем в файл — оттуда его
+            # читает `docker logs` (консоль контейнера занята init-ом)
+            envp = " ".join(f"{shell_quote(k + '=' + str(v))}" for k, v in
+                            (spec.get("env") or {}).items())
+            cdp = f"cd {shell_quote(str(spec['workdir']))} && " if spec.get("workdir") else ""
+            inner = cdp + (envp + " " if envp else "") + \
+                " ".join(shell_quote(x) for x in run)
             subprocess.run(["incus", "exec", name, "--project", proj, "--", "sh", "-c",
-                            f"({argv} >/dev/null 2>&1 &) ; sleep 1"],
+                            f"mkdir -p /var/log; ({inner}) >{DOCKER_LOG} 2>&1 &"],
                            capture_output=True, timeout=120)
         else:
-            # без -d: как docker — отдаём вывод команды; если она живёт
-            # (сервер), считаем запущенной в фоне и возвращаемся по таймауту
-            for _attempt in range(3):
-                try:
-                    er = subprocess.run(["incus", "exec", name, "--project", proj, "--",
-                                         "sh", "-c", f"exec {argv}"],
-                                        capture_output=True, text=True, timeout=90)
-                    out = (er.stdout or "") + (er.stderr or "")
-                    spec["_exec_rc"] = er.returncode
-                    break
-                except subprocess.TimeoutExpired:
-                    # команда живёт (сервер) — это не ошибка, отдаём управление
-                    spec["_exec_timeout"] = True
-                    out = ""
-                    break
-                time.sleep(2)
+            try:
+                er = subprocess.run(exec_args, capture_output=True, text=True, timeout=90)
+                out = (er.stdout or "") + (er.stderr or "")
+                spec["_exec_rc"] = er.returncode
+            except subprocess.TimeoutExpired:
+                spec["_exec_timeout"] = True
             spec["_exec_ran"] = True
     if host_ports:
         publish_into_agent(user, host_ports)
@@ -941,9 +982,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": "укажи имя контейнера"})
             proj = project_for(self.user)
             name = resolve_instance(proj, name)
+            lf = subprocess.run(["incus", "exec", name, "--project", proj, "--",
+                                 "cat", DOCKER_LOG], capture_output=True, text=True,
+                                timeout=60)
+            if lf.returncode == 0 and (lf.stdout or "").strip():
+                return self._json(200, {"code": 0, "stdout": lf.stdout[-60000:], "stderr": ""})
             r = subprocess.run(["incus", "console", name, "--project", proj,
                                 "--show-log"], capture_output=True, text=True, timeout=60)
-            txt = r.stdout or r.stderr
+            txt = scrub_console(r.stdout or r.stderr)
             return self._json(200, {"code": 0 if r.returncode == 0 else 1,
                                     "stdout": txt[-60000:], "stderr": ""})
         return self._json(404, {"error": "unknown"})
@@ -975,8 +1021,12 @@ class Handler(BaseHTTPRequestHandler):
                 want = resolve_instance(proj, want)
                 rr = subprocess.run(["incus", "delete", want, "--force", "--project", proj],
                                     capture_output=True, text=True, timeout=120)
-                return self._json(200 if rr.returncode == 0 else 500,
-                                  {"code": rr.returncode, "stderr": rr.stderr[-2000:]})
+                if rr.returncode == 0:
+                    return self._json(200, {"code": 0, "stdout": want})
+                if "not found" in (rr.stderr or "").lower():
+                    return self._json(404, {"code": 1,
+                                            "stderr": f"Error: No such container: {want}\n"})
+                return self._json(500, {"code": 1, "stderr": rr.stderr[-2000:]})
             if self.path == "/run":
                 spec = body
                 img = (spec.get("image") or "").strip()
@@ -985,6 +1035,18 @@ class Handler(BaseHTTPRequestHandler):
                 name = spec.get("name") or ""
                 if name and not re.match(r"^[a-z0-9][a-z0-9_.-]*$", name):
                     return self._json(400, {"error": f"недопустимое имя: {name}"})
+                for _p in (spec.get("ports") or []):
+                    try:
+                        hp, _cp = parse_port_spec(_p)
+                    except Exception:
+                        continue
+                    if not port_is_free(hp):
+                        return self._json(409, {
+                            "code": 1, "stdout": "",
+                            "stderr": ("docker: Error response from daemon: driver failed "
+                                       f"programming external connectivity: Bind for 0.0.0.0:{hp} "
+                                       "failed: port is already allocated.\n"),
+                            "error": f"порт {hp} занят"})
                 if name:
                     proj0 = project_for(self.user)
                     if instance_exists(proj0, name):
@@ -1056,7 +1118,7 @@ class Handler(BaseHTTPRequestHandler):
                         txt = (lr.stdout or "").strip()
                         if not txt and lr.stderr:
                             txt = lr.stderr.strip()
-                        lines = txt.split("\n")[-tail:]
+                        lines = scrub_console(txt).split("\n")[-tail:]
                         if lines:
                             chunks.append(f"{n} | " + "\n".join(lines))
                     body_txt = "\n".join(chunks)

@@ -254,9 +254,20 @@ else:
     force=0; target=""
     for a in "$@"; do case "$a" in -f|--force) force=1 ;; *) target="$a" ;; esac; done
     [ -n "$target" ] || die "docker rm: укажи имя контейнера"
-    api POST /rm "$(python3 -c 'import json,sys;print(json.dumps({"name":sys.argv[1]}))' "$target")" >/dev/null \
-      && echo "$target" || die "не удалось удалить $target"
-    exit 0 ;;
+    resp=$(api POST /rm "$(python3 -c 'import json,sys;print(json.dumps({"name":sys.argv[1]}))' "$target")") \
+      || die "не удалось отправить запрос брокеру"
+    printf '%s' "$resp" | TARGET="$target" python3 -c '
+import json, os, sys
+d = json.load(sys.stdin)
+code = int(d.get("code") or 0)
+if code:
+    err = (d.get("stderr") or "").strip()
+    if err:
+        print(err, file=sys.stderr)
+    sys.exit(code)
+print(os.environ["TARGET"])
+'
+    exit $? ;;
   pull)
     img="${1:-}"; [ -n "$img" ] || die "docker pull: укажи образ"
     api POST /pull "$(python3 -c 'import json,sys;print(json.dumps({"image":sys.argv[1]}))' "$img")" | print_result

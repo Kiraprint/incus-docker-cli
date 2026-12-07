@@ -47,6 +47,10 @@ CALLS = []
 def fake_run(args, **kw):
     a = [str(x) for x in args]
     CALLS.append(a)
+    if "cat" in a and "docker.log" in " ".join(a):
+        if "db-1" in a:
+            return FakeProc("", rc=1)   # у db-1 лог-файла нет
+        return FakeProc("lifecycle-marker\n")
     if "exec" in a and "true" not in a:
         return FakeProc("", rc=3)
     joined = " ".join(a)
@@ -54,6 +58,10 @@ def fake_run(args, **kw):
     if "image" in a and "list" in a:
         return FakeProc(json.dumps(IMAGES))
     if "incus" in a and "list" in a:
+        # конкретное имя: incus list <name> возвращает только его
+        for inst in INSTANCES:
+            if inst["name"] in a and csv:
+                return FakeProc(inst["name"] + "\n")
         if csv and "all" not in a and a[-1] in ("n", "name"):
             return FakeProc("\n".join(i["name"] for i in INSTANCES) + "\n")
         if csv:
@@ -151,10 +159,20 @@ class TestImages(ServerCase):
 
 
 class TestLogs(ServerCase):
-    def test_logs(self):
+    def test_logs_from_logfile(self):
         code, body = self.get("/logs?name=web-1")
         self.assertEqual(code, 200)
+        self.assertIn("lifecycle-marker", body["stdout"])
+
+    def test_logs_console_fallback(self):
+        # у db-1 нет файла лога → показываем консоль, без шума init
+        code, body = self.get("/logs?name=db-1")
+        self.assertEqual(code, 200)
         self.assertIn("nginx started", body["stdout"])
+
+    def test_logs_prefers_container_logfile(self):
+        code, body = self.get("/logs?name=web-1")
+        self.assertEqual(body["stdout"].strip(), "lifecycle-marker")
 
     def test_logs_without_name(self):
         code, _ = self.get("/logs")
@@ -235,6 +253,32 @@ class TestLocalImageRun(ServerCase):
                                         "detach": True, "volumes": ["/etc:/host-etc"]})
         self.assertEqual(code, 500)
         self.assertIn("outside the user workspace", body["stderr"])
+
+
+class TestPorts(ServerCase):
+    def test_busy_port_rejected(self):
+        import socket
+        srv = socket.socket()
+        srv.bind(("0.0.0.0", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        try:
+            code, body = self.post("/run", {"image": "alpine:3.20", "name": "pp1",
+                                            "detach": True, "ports": [f"{port}:80"]})
+            self.assertEqual(code, 409)
+            self.assertIn("already allocated", body["stderr"])
+        finally:
+            srv.close()
+
+    def test_free_port_allowed(self):
+        import socket
+        s = socket.socket()
+        s.bind(("0.0.0.0", 0))
+        port = s.getsockname()[1]
+        s.close()
+        code, body = self.post("/run", {"image": "alpine:3.20", "name": "pp2",
+                                        "detach": True, "ports": [f"{port}:80"]})
+        self.assertNotEqual(code, 409, body)
 
 
 class TestRunConflicts(ServerCase):
