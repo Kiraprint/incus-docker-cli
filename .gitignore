@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+tests/e2e/.work/
+tests/integration/ws/

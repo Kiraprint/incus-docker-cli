@@ -1,0 +1,103 @@
+# incus-docker-cli
+
+Привычный `docker` и `docker compose` поверх [Incus](https://linuxcontainers.org/incus/).
+
+Задача — дать агенту (или человеку) в Incus-контейнере нормальный контейнерный
+воркфлоу, **не выдавая ему docker-сокет**, то есть не отдавая root на хосте.
+
+```
+агент ── docker/docker-compose ──▶ 127.0.0.1:2375
+                                      │ (Incus proxy-устройство)
+                                      ▼
+                              брокер на хосте (этот репозиторий)
+                                      │
+                                      ▼
+                        incus-compose / incus в проекте юзера
+```
+
+Юзер определяется **по порту**, на который пришло соединение, а не по параметру
+запроса — подделать его изнутри контейнера нельзя.
+
+## Что поддерживается
+
+| Команда | Статус |
+|---|---|
+| `docker ps`, `images`, `logs`, `version`, `--version`, `--help` | ✅ |
+| `docker run [-d] [--rm] [--name] [-p] [-e] [-v] [-w] [--entrypoint] IMAGE [CMD]` | ✅ |
+| `docker rm [-f]` | ✅ |
+| `docker pull`, `docker build -t` | ✅ |
+| `docker compose up`, `down`, `ps`, `logs` | ✅ |
+| DNS между сервисами стека (`curl http://web/`) | ✅ |
+| `exec`, `push`, `login`, `inspect`, `start`, `stop`, `restart`, `build` без Dockerfile-контекста | ❌ говорит прямо |
+
+## Установка
+
+```bash
+sudo ./install.sh                       # брокер + пример конфига
+sudo ./install.sh --config my.json      # сразу со своим конфигом
+```
+
+Шим (`/usr/local/lib/incus-docker/docker-shim`) в PATH хоста не ставится
+намеренно: его монтируют внутрь контейнеров как `docker` и `docker-compose`.
+
+## Конфигурация
+
+`/etc/incus-docker/config.json` (путь переопределяется `INCUS_DOCKER_CONFIG`),
+см. [config/example.json](config/example.json).
+
+| Ключ | Смысл |
+|---|---|
+| `port_base`, `base_start`, `base_step` | как из `idmap_base` выводится порт брокера |
+| `users` | явный список: `{имя: {port, workspace, idmap_base}}` |
+| `users_file` | либо файл `<user> <idmap_base> <state>` |
+| `project_prefix` | имя Incus-проекта: `user-<name>` |
+| `workspace_root` | каталог юзера на хосте (контейнерный `/workspace`) |
+| `pool`, `network` | диск и сеть для инстансов |
+| `image_prefix` | префикс алиасов образов |
+| `hooks.after_up` | скрипт `(user, ports...)` после публикации портов |
+
+Хук `after_up` — точка расширения: например, пробросить опубликованные порты
+внутрь контейнера агента, чтобы `curl localhost:PORT` работал и там.
+
+## Чем это отличается от настоящего Docker
+
+Осознанные расхождения (тесты их фиксируют):
+
+- **Идентификаторы.** `docker run -d` печатает имя/короткий id инстанса, а не
+  64-символьный digest — сетка `ps` и `images` тоже своя.
+- **Сборка.** `docker build` использует `buildx` + `docker export` на хосте;
+  кеш слоёв общий с хостовым Docker, но не с registry.
+- **Образы живут в проекте юзера** (Incus-образ), а не в общем хранилище
+  Docker. `docker pull` тянет OCI в проект, `docker images` показывает
+  repo:tag из исходной ссылки.
+- **`-v` мапится** из контейнерного `/workspace/...` в хостовый каталог юзера.
+- **`exec` не поддерживается**: это фактически root в чужом контейнере.
+  Для отладки стека есть `compose logs`.
+
+## Тесты
+
+```bash
+# быстрые, без Incus и сети
+python3 -m unittest discover -s tests/unit -v       # логика брокера
+python3 -m unittest discover -s tests/contract -v   # что шим отправляет
+
+# дифференциальные, нужен хост с Docker + Incus
+sudo ./tests/e2e/run.sh --cli docker        # эталон
+sudo ./tests/e2e/run.sh --cli /usr/local/lib/incus-docker/docker-shim  # шим
+```
+
+E2E-харнесс прогоняет одни и те же сценарии настоящим Docker и шимом и
+сравнивает поведение: коды возврата, наличие контейнеров, ответы по портам,
+DNS между сервисами. Шим обязан вести себя так же, кроме перечисленных выше
+расхождений.
+
+## Безопасность
+
+- Docker-сокет не выдаётся; каждая операция идёт через брокер.
+- У юзера свой Incus-проект (`restricted=true`) со своими квотами.
+- Пути проверяются: брокер принимает только файлы внутри workspace юзера.
+- Юзер определяется по порту сокета; параметры запроса его не задают.
+
+## Лицензия
+
+MIT

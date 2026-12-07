@@ -1,0 +1,30 @@
+{
+  "_comment": "Пример конфига /etc/incus-docker/config.json. Путь переопределяется INCUS_DOCKER_CONFIG.",
+
+  "port_base": 8000,
+  "base_start": 1065536,
+  "base_step": 65536,
+
+  "project_prefix": "user-",
+  "workspace_root": "/srv/users",
+  "pool": "default",
+  "network": "agentbr0",
+  "incus_compose": "/usr/local/bin/incus-compose",
+
+  "project_limits": {
+    "cpu": "4",
+    "memory": "4GiB",
+    "processes": "1000"
+  },
+
+  "users": {
+    "alice": { "port": 8001, "workspace": "/srv/users/alice" },
+    "bob": { "port": 8002 }
+  },
+
+  "users_file": null,
+
+  "hooks": {
+    "after_up": null
+  }
+}

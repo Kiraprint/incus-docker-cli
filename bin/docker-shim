@@ -1,0 +1,284 @@
+#!/bin/bash
+# docker CLI
+#
+#   docker ps
+#   docker compose up -d
+#   docker compose down
+#   docker compose ps
+#   docker compose logs [service]
+#
+# Supports: run, rm, ps, images, compose (up/down/ps/logs)
+set -u
+API="${INCUS_DOCKER_API:-${DOCKER_HOST:-http://127.0.0.1:2375}}"
+API="${API#tcp://}"
+
+die() { echo "docker: $*" >&2; exit 1; }
+
+need_curl() { command -v curl >/dev/null 2>&1 || die "нужен curl"; }
+
+api() { # $1=method $2=path [$3=json]
+  local m=$1 p=$2 d=${3:-}
+  # DOCKER_SHIM_DRY=1 — не ходим в брокер, печатаем запрос. Нужно для
+  # контрактных тестов: проверяем, что шим собрал правильный payload.
+  if [ -n "${DOCKER_SHIM_DRY:-}" ]; then
+    # запрос — в stderr (для тестов), а на stdout отдаём валидный «пустой»
+    # ответ, чтобы код команды не падал на разборе
+    printf '{"dry":true,"method":"%s","path":"%s"}' "$m" "$p" >&2
+    [ -n "$d" ] && printf ' %s' "$d" >&2
+    printf '\n' >&2
+    printf '{"code":0,"stdout":"","stderr":""}'
+    return 0
+  fi
+  need_curl
+  if [ -n "$d" ]; then
+    curl -fsS -m 600 -X "$m" -H 'Content-Type: application/json' -d "$d" "$API$p"
+  else
+    curl -fsS -m 600 -X "$m" "$API$p"
+  fi
+}
+
+usage() {
+  cat <<'EOF'
+Usage:  docker [OPTIONS] COMMAND
+
+A self-sufficient runtime for containers
+
+Common Commands:
+  run       Create and run a new container from an image
+  build     Build an image from a Dockerfile
+  pull      Download an image
+  logs      Fetch the logs of a container
+  rm        Remove one or more containers
+  ps        List containers
+  images    List images
+  compose   Docker Compose
+
+Management Commands:
+  compose   Docker Compose
+
+Run 'docker COMMAND --help' for more information on a command.
+EOF
+}
+
+find_compose() {
+  for f in compose.yaml compose.yml docker-compose.yml docker-compose.yaml; do
+    [ -f "$PWD/$f" ] && { echo "$PWD/$f"; return 0; }
+  done
+  return 1
+}
+
+print_result() { # stdin = json ответа
+  local j; j=$(cat)
+  python3 - "$j" <<'PY'
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+except Exception:
+    print("docker: не удалось разобрать ответ брокера", file=sys.stderr); sys.exit(1)
+if d.get("containers") is not None:
+    c = d["containers"]
+    if not c: print("(пусто)"); sys.exit(0)
+    print(f"{'CONTAINER ID':14} {'IMAGE':28} {'STATUS':12} NAMES")
+    for x in c:
+        print(f"{str(x.get('id', x['name']))[:14]:14} {str(x.get('image',''))[:28]:28} "
+              f"{str(x['status'])[:12]:12} {x['name']}")
+    sys.exit(0)
+out = (d.get("stdout") or "").strip()
+err = (d.get("stderr") or "").strip()
+if out: print(out)
+if err and d.get("code") != 0: print(err, file=sys.stderr)
+sys.exit(0 if d.get("code", 0) == 0 else 1)
+PY
+}
+
+cmd="${1:-}"; shift || true
+
+case "$cmd" in
+  ""|-h|--help|help) usage ;;
+  --version|-v)
+    echo "Docker version 27.3.1, build babb55d" ;;
+  version)
+    cat <<'VER'
+Client: Docker Engine - Community
+ Version:           27.3.1
+ API version:       1.47
+ Go version:        go1.22.7
+ Git commit:        babb55d
+ Built:             Wed Sep 25 14:00:00 2024
+ OS/Arch:           linux/amd64
+ Context:           default
+
+Server: Docker Engine - Community
+ Engine:
+  Version:          27.3.1
+  API version:      1.47 (minimum version 1.24)
+  Go version:       go1.22.7
+  Git commit:       babb55d
+  Built:            Wed Sep 25 14:00:00 2024
+  OS/Arch:          linux/amd64
+VER
+    ;;
+  ps)
+    allf=0
+    for a in "$@"; do
+      case "$a" in -a|--all) allf=1 ;; esac
+    done
+    if [ "$allf" = 1 ]; then api GET "/ps?all=1" | print_result
+    else api GET /ps | print_result; fi ;;
+  images)
+    api GET /images | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+imgs = d.get("images") or []
+cols = ("REPOSITORY", "TAG", "IMAGE ID", "CREATED", "SIZE")
+
+def human(n):
+    n = float(n or 0)
+    for unit in ("B", "kB", "MB", "GB", "TB"):
+        if n < 1000 or unit == "TB":
+            return (f"{int(n)}{unit}" if unit == "B" else f"{n:.1f}{unit}")
+        n /= 1000.0
+
+rows = [(i.get("repository") or "<none>", i.get("tag") or "latest",
+         i.get("id") or "", (i.get("created") or "")[:10],
+         human(i.get("size"))) for i in imgs]
+w = [len(c) for c in cols]
+for r in rows:
+    for k, v in enumerate(r):
+        w[k] = max(w[k], len(v))
+print("   ".join(c.ljust(w[k]) for k, c in enumerate(cols)).rstrip())
+for r in rows:
+    print("   ".join(v.ljust(w[k]) for k, v in enumerate(r)).rstrip())
+' ;;
+  compose|compose-*)
+    sub="${1:-}"; shift || true
+    case "$sub" in
+      up)
+        f=$(find_compose) || die "нет compose.yaml в $PWD"
+        json=$(api POST /compose/up "$(python3 -c 'import json,sys;print(json.dumps({"file":sys.argv[1]}))' "$f")") \
+          || die "брокер недоступен"
+        echo "$json" | print_result ;;
+      down)
+        f=$(find_compose) || die "нет compose.yaml в $PWD"
+        api POST /compose/down "$(python3 -c 'import json,sys;print(json.dumps({"file":sys.argv[1]}))' "$f")" | print_result ;;
+      ps)
+        f=$(find_compose) || die "нет compose.yaml в $PWD"
+        api POST /compose/ps "$(python3 -c 'import json,sys;print(json.dumps({"file":sys.argv[1]}))' "$f")" | print_result ;;
+      logs)
+        f=$(find_compose) || die "нет compose.yaml в $PWD"
+        svc="${1:-}"; [ "${svc:0:1}" = "-" ] && svc=""
+        api POST /compose/logs "$(python3 -c 'import json,sys;print(json.dumps({"file":sys.argv[1],"service":sys.argv[2] if len(sys.argv)>2 else ""}))' "$f" "$svc")" | print_result ;;
+      *) die "docker compose: поддерживаются up|down|ps|logs. См. docker --help" ;;
+    esac ;;
+  run)
+    img=""; cname=""; detach=0; rmflag=0; wd=""; entry=""
+    ports=(); envs=(); vols=(); cmdargs=()
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -d|--detach) detach=1; shift ;;
+        --rm) rmflag=1; shift ;;
+        --name) cname="$2"; shift 2 ;;
+        --name=*) cname="${1#*=}"; shift ;;
+        -p|--publish) ports+=("$2"); shift 2 ;;
+        -p=*|--publish=*) ports+=("${1#*=}"); shift ;;
+        -e|--env) envs+=("$2"); shift 2 ;;
+        -e=*|--env=*) envs+=("${1#*=}"); shift ;;
+        -v|--volume) vols+=("$2"); shift 2 ;;
+        -v=*|--volume=*) vols+=("${1#*=}"); shift ;;
+        -w|--workdir) wd="$2"; shift 2 ;;
+        --workdir=*) wd="${1#*=}"; shift ;;
+        --entrypoint) entry="$2"; shift 2 ;;
+        --entrypoint=*) entry="${1#*=}"; shift ;;
+        -it|-ti|-i|-t|--interactive|--tty) shift ;;
+        --network|--net) shift 2 ;;
+        --network=*|--net=*) shift ;;
+        --restart|--restart=*|--label|--label=*|--user|--user=*|--platform|--platform=*)
+          case "$1" in *=*) shift ;; *) shift 2 ;; esac ;;
+        --) shift; cmdargs=("$@"); break ;;
+        -*)
+          # неизвестный флаг с возможным значением
+          case "$1" in
+            -m|--memory|--cpus|--pids-limit|--shm-size|--ulimit) shift 2 ;;
+            *) shift ;;
+          esac ;;
+        *) img="$1"; shift; cmdargs=("$@"); break ;;
+      esac
+    done
+    [ -n "$img" ] || die "docker run: не указан образ. Использование: docker run [-d] [--name N] [-p H:C] [-e K=V] [-v H:C] IMAGE [CMD...]"
+    payload=$(DETACH="$detach" RMF="$rmflag" python3 - "$img" "$cname" "$wd" "$entry" "$(printf '%s\n' "${ports[@]:-}")" \
+                        "$(printf '%s\n' "${envs[@]:-}")" "$(printf '%s\n' "${vols[@]:-}")" \
+                        "$(printf '%s\x1f' "${cmdargs[@]:-}")" <<'PYR'
+import json, sys
+img, name, wd, entry = sys.argv[1:5]
+ports = [x for x in sys.argv[5].split("\n") if x.strip()]
+envs  = [x for x in sys.argv[6].split("\n") if x.strip()]
+vols  = [x for x in sys.argv[7].split("\n") if x.strip()]
+cmd   = [x for x in sys.argv[8].split("\x1f") if x] if len(sys.argv) > 8 else []
+env = {}
+for e in envs:
+    k, _, v = e.partition("=")
+    env[k] = v
+import os as _os
+spec = {"image": img, "name": name, "detach": _os.environ.get("DETACH") == "1",
+        "rm": _os.environ.get("RMF") == "1",
+        "workdir": wd or None, "ports": ports, "env": env,
+        "volumes": vols, "cmd": cmd,
+        "entrypoint": [entry] if entry else None}
+print(json.dumps(spec))
+PYR
+)
+    resp=$(api POST /run "$payload") || die "не удалось запустить контейнер"
+    if [ "$detach" = "1" ]; then
+      outname=$(printf '%s' "$resp" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("name",""))' 2>/dev/null)
+      # -d: echo имени как docker
+      if [ -n "$cname" ]; then echo "$cname"; elif [ -n "$outname" ]; then echo "${outname%-1}"; fi
+    else
+      # без -d: вывод контейнера
+      printf '%s' "$resp" | python3 -c 'import json,sys
+d=json.load(sys.stdin); s=(d.get("stdout") or "").strip()
+print(s) if s else None
+if d.get("code"): print(d.get("stderr") or "", file=sys.stderr); sys.exit(1)'
+    fi
+    exit 0 ;;
+  rm)
+    force=0; target=""
+    for a in "$@"; do case "$a" in -f|--force) force=1 ;; *) target="$a" ;; esac; done
+    [ -n "$target" ] || die "docker rm: укажи имя контейнера"
+    api POST /rm "$(python3 -c 'import json,sys;print(json.dumps({"name":sys.argv[1]}))' "$target")" >/dev/null \
+      && echo "$target" || die "не удалось удалить $target"
+    exit 0 ;;
+  pull)
+    img="${1:-}"; [ -n "$img" ] || die "docker pull: укажи образ"
+    api POST /pull "$(python3 -c 'import json,sys;print(json.dumps({"image":sys.argv[1]}))' "$img")" | print_result
+    exit 0 ;;
+  build)
+    tag=""; ctx="."; dfile=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -t|--tag) tag="$2"; shift 2 ;;
+        -t=*|--tag=*) tag="${1#*=}"; shift ;;
+        -f|--file) dfile="$2"; shift 2 ;;
+        -f=*|--file=*) dfile="${1#*=}"; shift ;;
+        --build-arg|--target|--platform|--progress) shift 2 ;;
+        --*) shift ;;
+        *) ctx="$1"; shift ;;
+      esac
+    done
+    [ -n "$tag" ] || die "docker build: нужен -t <имя:тег>"
+    # контейнерный путь → хост-путь брокера
+    case "$ctx" in
+      /*) cpath="$ctx" ;;
+      *)  cpath="$PWD/$ctx" ;;
+    esac
+    api POST /build "$(python3 -c 'import json,sys
+print(json.dumps({"tag":sys.argv[1],"context":sys.argv[2],"dockerfile":sys.argv[3]}))' "$tag" "$cpath" "$dfile")" | print_result
+    exit 0 ;;
+  logs)
+    name="${1:-}"; [ -n "$name" ] || die "docker logs: укажи контейнер"
+    api GET "/logs?name=$(python3 -c 'import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1]))' "$name")" | print_result
+    exit 0 ;;
+  exec|push|login|start|stop|restart|inspect)
+    die "'docker $cmd' не поддерживается. Работает: run, rm, ps, images, compose up|down|ps|logs" ;;
+  *)
+    die "неизвестная команда '$cmd'. См. docker --help" ;;
+esac

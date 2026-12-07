@@ -1,0 +1,18 @@
+[Unit]
+Description=incus-docker broker — docker/docker-compose поверх Incus
+Documentation=https://github.com/Kiraprint/incus-docker-cli
+After=incus.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/incus-docker-broker.py
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=5s
+# юнит читает /etc/incus-docker и дергает incus/incus-compose
+User=root
+NoNewPrivileges=no
+
+[Install]
+WantedBy=multi-user.target

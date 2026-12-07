@@ -1,0 +1,215 @@
+"""Интеграционные тесты HTTP-слоя брокера.
+
+Поднимаем настоящий ThreadingHTTPServer на свободном порту, а вызовы
+incus/incus-compose подменяем заглушкой. Цель — ловить 500 из-за ошибок
+в обработчиках (такие ошибки не видит ни один юнит-тест).
+
+Запуск: python3 -m unittest discover -s tests/integration -v
+"""
+import json
+import os
+import socket
+import sys
+import threading
+import unittest
+import urllib.error
+import urllib.request
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
+
+from incus_docker import broker  # noqa: E402
+
+INSTANCES = [
+    {"name": "web-1", "status": "Running", "config": {"image.description": "nginx"}},
+    {"name": "db-1", "status": "Stopped", "config": {"image.description": "alpine"}},
+]
+IMAGES = [{
+    "fingerprint": "abcdef0123456789",
+    "size": 3_700_000,
+    "created_at": "2026-12-01T10:00:00Z",
+    "aliases": [{"name": "omp-kir-alpine-3.20"}],
+    "properties": {"incusdocker.ref": "alpine:3.20",
+                   "incusdocker.repo": "alpine",
+                   "incusdocker.tag": "3.20"},
+}]
+
+
+class FakeProc:
+    def __init__(self, out="", rc=0, err=""):
+        self.stdout = out
+        self.stderr = err
+        self.returncode = rc
+
+
+def fake_run(args, **kw):
+    a = [str(x) for x in args]
+    joined = " ".join(a)
+    csv = "-f" in a and "csv" in a
+    if "image" in a and "list" in a:
+        return FakeProc(json.dumps(IMAGES))
+    if "incus" in a and "list" in a:
+        if csv and "all" not in a and a[-1] in ("n", "name"):
+            return FakeProc("\n".join(i["name"] for i in INSTANCES) + "\n")
+        if csv:
+            return FakeProc("\n".join(i["name"] for i in INSTANCES) + "\n")
+        return FakeProc(json.dumps(INSTANCES))
+    if "console" in a:
+        return FakeProc("nginx started\nlistening on 80\n")
+    if "incus-compose" in joined or "incus-compose" in a[0]:
+        return FakeProc("ensure instance web-1: done\nContainer web-1 Started\n")
+    return FakeProc("")
+
+
+class ServerCase(unittest.TestCase):
+    """Один сервер на класс: быстрее и достаточно."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._saved_cfg = dict(broker.CONFIG)
+        cls._saved_run = broker.subprocess.run
+        cls.tmp = os.path.join(os.path.dirname(__file__), "ws")
+        os.makedirs(os.path.join(cls.tmp, "kir"), exist_ok=True)
+
+        broker.CONFIG = dict(broker.DEFAULTS)
+        broker.CONFIG.update({"workspace_root": cls.tmp, "image_prefix": "omp-"})
+        broker.subprocess.run = fake_run
+
+        cls.sock = socket.socket()
+        cls.sock.bind(("127.0.0.1", 0))
+        cls.port = cls.sock.getsockname()[1]
+        cls.sock.close()
+
+        from http.server import ThreadingHTTPServer
+        handler = type("H_TEST", (broker.Handler,), {"user": "kir"})
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", cls.port), handler)
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        broker.CONFIG = cls._saved_cfg
+        broker.subprocess.run = cls._saved_run
+
+    def get(self, path):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.port}{path}", timeout=20) as r:
+                return r.status, json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}")
+
+    def post(self, path, payload):
+        data = json.dumps(payload).encode()
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=data,
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return r.status, json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}")
+
+
+class TestHealth(ServerCase):
+    def test_health(self):
+        code, body = self.get("/health")
+        self.assertEqual(code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["user"], "kir")
+
+
+class TestPs(ServerCase):
+    def test_ps_shows_only_running(self):
+        code, body = self.get("/ps")
+        self.assertEqual(code, 200)
+        names = [c["name"] for c in body["containers"]]
+        self.assertEqual(names, ["web-1"])
+
+    def test_ps_all(self):
+        code, body = self.get("/ps?all=1")
+        self.assertEqual(code, 200)
+        self.assertEqual(len(body["containers"]), 2)
+
+    def test_ps_has_id(self):
+        code, body = self.get("/ps")
+        self.assertRegex(body["containers"][0]["id"], r"^[0-9a-f]{12}$")
+
+
+class TestImages(ServerCase):
+    def test_images(self):
+        code, body = self.get("/images")
+        self.assertEqual(code, 200)
+        img = body["images"][0]
+        self.assertEqual(img["repository"], "alpine")
+        self.assertEqual(img["tag"], "3.20")
+        self.assertEqual(img["id"], "abcdef012345")
+
+
+class TestLogs(ServerCase):
+    def test_logs(self):
+        code, body = self.get("/logs?name=web-1")
+        self.assertEqual(code, 200)
+        self.assertIn("nginx started", body["stdout"])
+
+    def test_logs_without_name(self):
+        code, _ = self.get("/logs")
+        self.assertEqual(code, 400)
+
+
+class TestErrors(ServerCase):
+    def test_unknown_path(self):
+        code, _ = self.get("/nope")
+        self.assertEqual(code, 404)
+
+    def test_pull_without_image(self):
+        code, _ = self.post("/pull", {})
+        self.assertEqual(code, 400)
+
+    def test_run_without_image(self):
+        code, _ = self.post("/run", {})
+        self.assertEqual(code, 400)
+
+    def test_build_without_tag(self):
+        code, _ = self.post("/build", {"context": "/workspace"})
+        self.assertEqual(code, 400)
+
+    def test_compose_outside_workspace_rejected(self):
+        code, body = self.post("/compose/up", {"file": "/etc/passwd"})
+        self.assertEqual(code, 403)
+        self.assertIn("workspace", body.get("error", ""))
+
+    def test_compose_missing_file(self):
+        code, _ = self.post("/compose/up", {"file": "/workspace/none.yaml"})
+        self.assertEqual(code, 400)
+
+    def test_bad_json_body_does_not_crash(self):
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
+        conn.request("POST", "/pull", body="{ not json",
+                     headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        self.assertIn(resp.status, (400, 500))
+        conn.close()
+
+
+class TestCompose(ServerCase):
+    def test_compose_up_scrubs_noise(self):
+        path = os.path.join(self.tmp, "kir", "compose.yaml")
+        with open(path, "w") as f:
+            f.write("services: {}\n")
+        code, body = self.post("/compose/up", {"file": "/workspace/compose.yaml"})
+        self.assertEqual(code, 200)
+        self.assertNotIn("ensure instance", body["stdout"])
+        self.assertIn("Container web-1 Started", body["stdout"])
+
+    def test_compose_logs_uses_console(self):
+        path = os.path.join(self.tmp, "kir", "compose.yaml")
+        with open(path, "w") as f:
+            f.write("services: {}\n")
+        code, body = self.post("/compose/logs", {"file": "/workspace/compose.yaml",
+                                                 "service": "web"})
+        self.assertEqual(code, 200)
+        self.assertIn("nginx started", body["stdout"])
+
+
+if __name__ == "__main__":
+    unittest.main()

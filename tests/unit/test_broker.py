@@ -1,0 +1,246 @@
+"""Юнит-тесты брокера: чистая логика без Incus и без сети.
+
+Запуск: python3 -m unittest discover -s tests/unit -v
+"""
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
+
+from incus_docker import broker  # noqa: E402
+
+
+class ConfigBase(unittest.TestCase):
+    def setUp(self):
+        self._saved = dict(broker.CONFIG)
+        broker.CONFIG = dict(broker.DEFAULTS)
+
+    def tearDown(self):
+        broker.CONFIG = self._saved
+
+
+class TestLoadConfig(ConfigBase):
+    def test_defaults_when_file_missing(self):
+        cfg = broker.load_config("/nonexistent/config.json")
+        self.assertEqual(cfg["port_base"], 8000)
+        self.assertEqual(cfg["network"], "agentbr0")
+        self.assertEqual(cfg["users"], {})
+
+    def test_override_from_file(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump({"network": "mynet", "port_base": 9000}, f)
+            path = f.name
+        try:
+            cfg = broker.load_config(path)
+            self.assertEqual(cfg["network"], "mynet")
+            self.assertEqual(cfg["port_base"], 9000)
+            # не заданное в файле берётся из дефолтов
+            self.assertEqual(cfg["project_prefix"], "user-")
+        finally:
+            os.unlink(path)
+
+    def test_broken_json_does_not_crash(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            f.write("{ not json")
+            path = f.name
+        try:
+            cfg = broker.load_config(path)
+            self.assertEqual(cfg["port_base"], 8000)
+        finally:
+            os.unlink(path)
+
+
+class TestUsersMap(ConfigBase):
+    def test_explicit_users(self):
+        cfg = dict(broker.DEFAULTS)
+        cfg["users"] = {"alice": {"port": 8001}, "bob": {"port": 8002}}
+        self.assertEqual(broker.users_map(cfg), {8001: "alice", 8002: "bob"})
+
+    def test_explicit_user_without_port_derives_from_base(self):
+        cfg = dict(broker.DEFAULTS)
+        cfg["users"] = {"alice": {"idmap_base": 1131072}}
+        # 8000 + (1131072-1065536)//65536 = 8000 + 1
+        self.assertEqual(broker.users_map(cfg), {8001: "alice"})
+
+    def test_inactive_user_skipped(self):
+        cfg = dict(broker.DEFAULTS)
+        cfg["users"] = {"alice": {"port": 8001, "state": "disabled"}}
+        self.assertEqual(broker.users_map(cfg), {})
+
+    def test_users_file_format(self):
+        with tempfile.NamedTemporaryFile("w", delete=False) as f:
+            f.write("# comment\n"
+                    "testuser 1065536 active\n"
+                    "kir 1131072 active\n"
+                    "old 1196608 disabled\n")
+            path = f.name
+        try:
+            cfg = dict(broker.DEFAULTS)
+            cfg["users_file"] = path
+            m = broker.users_map(cfg)
+            self.assertEqual(m, {8000: "testuser", 8001: "kir"})
+        finally:
+            os.unlink(path)
+
+    def test_explicit_users_win_over_file(self):
+        with tempfile.NamedTemporaryFile("w", delete=False) as f:
+            f.write("kir 1131072 active\n")
+            path = f.name
+        try:
+            cfg = dict(broker.DEFAULTS)
+            cfg["users"] = {"alice": {"port": 8001}}
+            cfg["users_file"] = path
+            m = broker.users_map(cfg)
+            self.assertEqual(m[8001], "alice")
+        finally:
+            os.unlink(path)
+
+
+class TestWorkspace(ConfigBase):
+    def test_default_layout(self):
+        broker.CONFIG["workspace_root"] = "/srv/users"
+        self.assertEqual(broker.workspace_of("kir"), "/srv/users/kir")
+
+    def test_per_user_override(self):
+        broker.CONFIG["users"] = {"kir": {"workspace": "/data/kir"}}
+        self.assertEqual(broker.workspace_of("kir"), "/data/kir")
+
+
+class TestProjectAndAlias(ConfigBase):
+    def test_project_for(self):
+        broker.CONFIG["project_prefix"] = "user-"
+        self.assertEqual(broker.project_for("Kir"), "user-kir")
+        self.assertEqual(broker.project_for("a b"), "user-a-b")
+
+    def test_alias_for_sanitizes(self):
+        broker.CONFIG["image_prefix"] = ""
+        self.assertEqual(broker.alias_for("kir", "docker.io/library/nginx:alpine"),
+                         "kir-docker.io-library-nginx-alpine")
+
+    def test_alias_for_prefix(self):
+        broker.CONFIG["image_prefix"] = "omp-"
+        self.assertEqual(broker.alias_for("kir", "redis:7-alpine"), "omp-kir-redis-7-alpine")
+
+    def test_alias_is_stable_and_bounded(self):
+        broker.CONFIG["image_prefix"] = ""
+        a = broker.alias_for("kir", "a" * 500)
+        self.assertEqual(a, broker.alias_for("kir", "a" * 500))
+        self.assertLessEqual(len(a), 120)
+
+
+class TestSanitizePath(ConfigBase):
+    def setUp(self):
+        super().setUp()
+        self.tmp = tempfile.mkdtemp()
+        broker.CONFIG["workspace_root"] = self.tmp
+
+    def tearDown(self):
+        super().tearDown()
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_default_compose_path(self):
+        self.assertEqual(broker.sanitize_path("kir", ""),
+                         os.path.join(os.path.realpath(self.tmp), "kir", "compose.yaml"))
+
+    def test_container_path_mapped_to_host(self):
+        os.makedirs(os.path.join(self.tmp, "kir", "proj"))
+        got = broker.sanitize_path("kir", "/workspace/proj/compose.yaml")
+        self.assertEqual(got, os.path.join(os.path.realpath(self.tmp), "kir",
+                                           "proj", "compose.yaml"))
+
+    def test_outside_workspace_rejected(self):
+        with self.assertRaises(PermissionError):
+            broker.sanitize_path("kir", "/etc/passwd")
+
+    def test_traversal_rejected(self):
+        os.makedirs(os.path.join(self.tmp, "kir"))
+        with self.assertRaises(PermissionError):
+            broker.sanitize_path("kir", "/workspace/../../etc/passwd")
+
+
+class TestScrub(unittest.TestCase):
+    def test_drops_incus_compose_noise(self):
+        text = ("ensure instance web-1: done\n"
+                "ensure network default: done\n"
+                "create project user-kir: done\n"
+                "delete instance web-1: done\n"
+                "Container web-1 Started\n")
+        out = broker.scrub(text)
+        self.assertNotIn("ensure instance", out)
+        self.assertNotIn("ensure network", out)
+        self.assertNotIn("create project", out)
+        self.assertNotIn("delete instance", out)
+        self.assertIn("Container web-1 Started", out)
+
+    def test_empty_input(self):
+        self.assertEqual(broker.scrub(""), "")
+
+    def test_keeps_ordinary_output(self):
+        text = "web-1\nRunning\n"
+        self.assertEqual(broker.scrub(text), text)
+
+
+class TestResolveInstanceName(ConfigBase):
+    """incus list делает нечёткий поиск: 'web' → 'web-1'. Берём вывод, не запрос."""
+
+    def test_uses_stdout(self):
+        calls = []
+
+        class R:
+            stdout = "web-1\n"
+            stderr = ""
+            returncode = 0
+
+        def fake_run(args, **kw):
+            calls.append(args)
+            return R()
+
+        saved = broker.subprocess.run
+        broker.subprocess.run = fake_run
+        try:
+            self.assertEqual(broker.resolve_instance("user-kir", "web"), "web-1")
+        finally:
+            broker.subprocess.run = saved
+
+    def test_empty_output_falls_back_to_request(self):
+        class R:
+            stdout = ""
+            stderr = "not found"
+            returncode = 1
+
+        saved = broker.subprocess.run
+        broker.subprocess.run = lambda *a, **k: R()
+        try:
+            self.assertEqual(broker.resolve_instance("user-kir", "web"), "web")
+        finally:
+            broker.subprocess.run = saved
+
+
+class TestHook(ConfigBase):
+    def test_no_hook_configured_is_noop(self):
+        broker.CONFIG["hooks"] = {}
+        broker.publish_into_agent("kir", [8080])  # не должно упасть
+
+    def test_hook_receives_user_and_ports(self):
+        tmp = tempfile.mkdtemp()
+        out = os.path.join(tmp, "args.txt")
+        hook = os.path.join(tmp, "hook.sh")
+        with open(hook, "w") as f:
+            f.write("#!/bin/sh\nprintf '%s\\n' \"$@\" > " + out + "\n")
+        os.chmod(hook, 0o755)
+        broker.CONFIG["hooks"] = {"after_up": hook}
+        try:
+            broker.publish_into_agent("kir", [8080, 9090])
+            with open(out) as f:
+                self.assertEqual(f.read().split(), ["kir", "8080", "9090"])
+        finally:
+            import shutil
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main()
