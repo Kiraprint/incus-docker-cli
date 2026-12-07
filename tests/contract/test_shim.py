@@ -174,6 +174,29 @@ class TestCompose(ShimBase):
         self.assertEqual(r["payload"]["service"], "web")
 
 
+class TestExec(ShimBase):
+    def test_exec_payload(self):
+        r = self.req("exec", "-e", "A=1", "-w", "/tmp", "-u", "root", "api", "ls", "-la")
+        self.assertEqual(r["path"], "/exec")
+        p = r["payload"]
+        self.assertEqual(p["name"], "api")
+        self.assertEqual(p["cmd"], ["ls", "-la"])
+        self.assertEqual(p["env"], {"A": "1"})
+        self.assertEqual(p["workdir"], "/tmp")
+        self.assertEqual(p["user"], "root")
+        self.assertFalse(p["detach"])
+
+    def test_exec_detach(self):
+        p = self.req("exec", "-d", "api", "sleep", "5")["payload"]
+        self.assertTrue(p["detach"])
+
+    def test_exec_requires_command(self):
+        env = dict(os.environ, DOCKER_SHIM_DRY="1")
+        proc = subprocess.run([SHIM, "exec", "api"], capture_output=True, text=True,
+                              env=env, timeout=60)
+        self.assertNotEqual(proc.returncode, 0)
+
+
 class TestLocalOutput(ShimBase):
     """Команды, которые отвечают без брокера."""
 
@@ -200,7 +223,7 @@ class TestLocalOutput(ShimBase):
 
 
 class TestUnsupported(ShimBase):
-    UNSUPPORTED = ["exec", "push", "login", "inspect", "start", "stop", "restart"]
+    UNSUPPORTED = ["push", "login", "inspect", "start", "stop", "restart"]
 
     def test_unsupported_commands_fail_loudly(self):
         for cmd in self.UNSUPPORTED:

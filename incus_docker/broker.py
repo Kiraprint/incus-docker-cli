@@ -204,7 +204,7 @@ def sanitize_path(user: str, path: str) -> str:
     return real
 
 
-def fix_raw_lxc(proj: str) -> int:
+def fix_raw_lxc(proj: str, names=None) -> int:
     """Возвращает число инстансов, которые удалось привести в RUNNING."""
     """Обход несовместимости incus-compose с LXC 6.
 
@@ -214,7 +214,12 @@ def fix_raw_lxc(proj: str) -> int:
     """
     r = subprocess.run(["incus", "list", "-f", "csv", "-c", "n", "--project", proj],
                        capture_output=True, text=True, timeout=30)
-    for inst in [x for x in r.stdout.split() if x]:
+    targets = [x for x in r.stdout.split() if x]
+    if names:
+        # только сервисы этого compose-файла: иначе чужой работающий стек
+        # маскирует ошибку запуска (running > 0 → code=0)
+        targets = [x for x in targets if x in set(names)]
+    for inst in targets:
         cfg = subprocess.run(["incus", "config", "show", inst, "--project", proj],
                              capture_output=True, text=True, timeout=30)
         if "lxc.environment.hooks" in cfg.stdout:
@@ -229,8 +234,15 @@ def fix_raw_lxc(proj: str) -> int:
     # проверяем итог
     r2 = subprocess.run(["incus", "list", "-f", "csv", "-c", "n,s", "--project", proj],
                         capture_output=True, text=True, timeout=30)
-    running = sum(1 for line in r2.stdout.splitlines()
-                  if line.strip().lower().endswith("running"))
+    running = 0
+    for line in r2.stdout.splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) < 2:
+            continue
+        if names and parts[0] not in set(names):
+            continue
+        if parts[-1].lower() == "running":
+            running += 1
     return running
 
 
@@ -333,6 +345,19 @@ def wait_healthy(proj: str, plan: dict, timeout: int = 300) -> dict:
         return {}
     # сервисы выключенных профилей инстансов не имеют — их не ждём
     present = _inst_state(proj)
+
+    def actual(info):
+        """Имя инстанса: container_name, либо <service>-1 как делает incus-compose."""
+        inst = info["container_name"]
+        if inst in present:
+            return inst
+        alt = f"{inst}-1"
+        return alt if alt in present else None
+
+    for info in plan.values():
+        real = actual(info)
+        if real:
+            info["container_name"] = real
     skipped = [n for n, i in plan.items() if i["container_name"] not in present]
     if skipped:
         log(f"  compose: вне профиля — {', '.join(sorted(skipped))}")
@@ -407,7 +432,7 @@ def ensure_gpu_device(proj: str, inst: str, count: int = 1):
                    if line.strip().startswith("gpu"))
     for i in range(existing, count):
         dev = "gpu" if i == 0 else f"gpu{i}"
-        r = subprocess.run(["incus", "config", "device", "add", inst, dev, "gpu", "gpu",
+        r = subprocess.run(["incus", "config", "device", "add", inst, dev, "gpu",
                             "--project", proj], capture_output=True, text=True, timeout=60)
         if r.returncode == 0:
             log(f"  {inst}: GPU проброшен ({dev})")
@@ -1188,13 +1213,49 @@ def add_container_names(text: str) -> str:
                 if cur_stripped.startswith("container_name:"):
                     has_cn = True
                 j += 1
-            if not has_cn:
+            # incus-compose требует минимум 2 символа: [a-zA-Z0-9][\w.-]+
+            if not has_cn and len(svc) >= 2 and re.match(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]+$", svc):
                 out.append(" " * (indent + 2) + f"container_name: {svc}")
             i += 1
             continue
 
         out.append(line)
         i += 1
+    return "\n".join(out)
+
+
+def strip_incus_gpu(text: str) -> str:
+    """Убирает x-incus.gpu перед передачей файла в incus-compose.
+
+    x-incus — это «сырые» ключи конфигурации Incus, и `gpu: 1` там отвергается
+    («Unknown configuration key: gpu»). Устройство GPU добавляем сами.
+    """
+    lines = text.split("\n")
+    out, i = [], 0
+    while i < len(lines):
+        line = lines[i]
+        m = re.match(r"^(\s*)x-incus:\s*$", line)
+        if not m:
+            out.append(line)
+            i += 1
+            continue
+        indent = len(m.group(1))
+        out.append(line)
+        i += 1
+        block = []
+        while i < len(lines):
+            cur = lines[i]
+            cur_indent = len(cur) - len(cur.lstrip())
+            if cur.strip() and cur_indent <= indent:
+                break
+            block.append(cur)
+            i += 1
+        kept = [ln for ln in block if not re.match(r"^\s*gpu:\s*(\d+|true|false)\s*$", ln)]
+        # если под x-incus ничего не осталось — убираем и сам ключ
+        if any(ln.strip() for ln in kept):
+            out.extend(kept)
+        else:
+            out.pop()
     return "\n".join(out)
 
 
@@ -1209,6 +1270,7 @@ def prepare_compose(user: str, path: str) -> str:
         return path
     new = add_container_names(text)
     new = flatten_multiline_commands(new)
+    new = strip_incus_gpu(new)
     if new == text:
         return path
     work = os.path.join(os.path.dirname(path), ".omp-compose-flat.yml")
@@ -1217,7 +1279,7 @@ def prepare_compose(user: str, path: str) -> str:
     return work
 
 
-def run_incus_compose(user: str, args, cwd: str, timeout=TIMEOUT_DEFAULT):
+def run_incus_compose(user: str, args, cwd: str, timeout=TIMEOUT_DEFAULT, plan_file=None):
     proj = ensure_project(user)
     compose_file = None
     if "-f" in args:
@@ -1237,7 +1299,10 @@ def run_incus_compose(user: str, args, cwd: str, timeout=TIMEOUT_DEFAULT):
         return 1, "", f"timeout {timeout}s"
     # после up — обход raw.lxc. args начинается с "-f <file>", поэтому ищем "up" в любом месте
     if "up" in args:
-        running = fix_raw_lxc(proj)
+        # план читаем из исходного файла: в рабочем копии x-incus.gpu вырезан
+        plan = compose_plan(plan_file or compose_file) if (plan_file or compose_file) else {}
+        expected = [i["container_name"] for i in plan.values()] or None
+        running = fix_raw_lxc(proj, expected)
         if running:
             # hosts пишем до повторного старта упавших сервисов, иначе api
             # падает на резолве postgres при первом же запуске
@@ -1248,7 +1313,9 @@ def run_incus_compose(user: str, args, cwd: str, timeout=TIMEOUT_DEFAULT):
                 time.sleep(3)
             # порядок старта по healthcheck/depends_on и проброс GPU
             try:
-                plan = compose_plan(compose_file) if compose_file else {}
+                # план читаем из исходного файла: в рабочей копии x-incus.gpu вырезан
+                src = plan_file or compose_file
+                plan = compose_plan(src) if src else {}
                 if plan:
                     wait_healthy(proj, plan,
                                  timeout=min(600, CONFIG.get("compose_timeout", 1800)))
@@ -1478,6 +1545,8 @@ class Handler(BaseHTTPRequestHandler):
                     flat = prepare_compose(self.user, f)
                     if flat != f:
                         args = ["-f", flat]
+                    for pr in body.get("profiles") or []:
+                        args += ["--profile", str(pr)]
                     args += ["up", "--detach", "--no-dns", "--no-healthd"]
                 elif action == "down":
                     # без --project: incus-compose понимает его как «удалить
@@ -1514,7 +1583,8 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     return self._json(400, {"error": f"unknown action {action}"})
                 tmo = CONFIG.get("compose_timeout") if action == "up" else TIMEOUT_DEFAULT
-                code, out, err = run_incus_compose(self.user, args, cwd, timeout=tmo or 1800)
+                code, out, err = run_incus_compose(self.user, args, cwd,
+                                                   timeout=tmo or 1800, plan_file=f)
                 out = scrub(out)
                 err = scrub(err)
                 return self._json(200 if code == 0 else 500,

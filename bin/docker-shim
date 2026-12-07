@@ -88,7 +88,8 @@ out = (d.get("stdout") or "").strip()
 err = (d.get("stderr") or "").strip()
 if out: print(out)
 if err and d.get("code") != 0: print(err, file=sys.stderr)
-sys.exit(0 if d.get("code", 0) == 0 else 1)
+code = int(d.get("code") or 0)
+sys.exit(code if 0 < code < 126 else (1 if code else 0))
 PY
 }
 

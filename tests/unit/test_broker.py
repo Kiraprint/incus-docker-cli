@@ -212,6 +212,12 @@ class TestContainerNames(unittest.TestCase):
         self.assertNotIn("container_name: data", out)
         self.assertNotIn("container_name: volumes", out)
 
+    def test_single_char_service_not_named(self):
+        # incus-compose требует имя минимум из 2 символов
+        src = "services:\n  g:\n    image: x\n"
+        out = broker.add_container_names(src)
+        self.assertNotIn("container_name", out)
+
     def test_indent_preserved(self):
         src = "services:\n  api:\n    image: x\n"
         out = broker.add_container_names(src)
@@ -315,6 +321,21 @@ services:
         self.assertEqual(self._plan("services: [\n"), {})
 
 
+class TestStripIncusGpu(unittest.TestCase):
+    def test_gpu_removed_with_empty_x_incus(self):
+        src = ("services:\n  a:\n    image: x\n    x-incus:\n      gpu: 1\n")
+        out = broker.strip_incus_gpu(src)
+        self.assertNotIn("gpu", out)
+        self.assertNotIn("x-incus", out)
+
+    def test_other_keys_kept(self):
+        src = ("services:\n  a:\n    image: x\n    x-incus:\n      gpu: 1\n"
+               "      limits.cpu: \"4\"\n")
+        out = broker.strip_incus_gpu(src)
+        self.assertNotIn("gpu:", out)
+        self.assertIn("limits.cpu", out)
+
+
 class TestScrub(unittest.TestCase):
     def test_drops_incus_compose_noise(self):
         text = ("ensure instance web-1: done\n"
@@ -335,6 +356,32 @@ class TestScrub(unittest.TestCase):
     def test_keeps_ordinary_output(self):
         text = "web-1\nRunning\n"
         self.assertEqual(broker.scrub(text), text)
+
+
+class TestFixRawLxcScope(ConfigBase):
+    """fix_raw_lxc считает только инстансы этого стека, иначе чужой работающий
+    стек маскирует ошибку запуска."""
+
+    def test_counts_only_requested_names(self):
+        class R:
+            def __init__(self, out, rc=0):
+                self.stdout, self.stderr, self.returncode = out, "", rc
+
+        def fake_run(args, **kw):
+            a = [str(x) for x in args]
+            if "list" in a and "n,s" in a:
+                return R("other,Running\nweb,Stopped\n")
+            if "list" in a:
+                return R("other\nweb\n")
+            return R("")
+
+        saved = broker.subprocess.run
+        broker.subprocess.run = fake_run
+        try:
+            self.assertEqual(broker.fix_raw_lxc("user-kir", ["web"]), 0)
+            self.assertEqual(broker.fix_raw_lxc("user-kir", ["other"]), 1)
+        finally:
+            broker.subprocess.run = saved
 
 
 class TestResolveInstanceName(ConfigBase):
