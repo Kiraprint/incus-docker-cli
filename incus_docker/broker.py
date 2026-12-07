@@ -239,6 +239,182 @@ def service_name(instance_name: str) -> str:
     return re.sub(r"-\d+$", "", instance_name)
 
 
+def compose_plan(path: str) -> dict:
+    """Разбирает compose: healthcheck, depends_on и запросы GPU по сервисам.
+
+    Возвращает {service: {healthcheck, deps, gpu}}. Пустой dict, если PyYAML
+    недоступен — тогда порядок обеспечивается только повторным стартом.
+    """
+    try:
+        import yaml  # python3-yaml
+    except ImportError:
+        log("  compose: PyYAML не установлен — healthcheck-гейтинг выключен")
+        return {}
+    try:
+        with open(path) as f:
+            data = yaml.safe_load(f) or {}
+    except Exception as e:
+        log(f"  compose: не разобрал {path}: {e}")
+        return {}
+
+    plan = {}
+    for name, svc in (data.get("services") or {}).items():
+        if not isinstance(svc, dict):
+            continue
+        hc = svc.get("healthcheck") or {}
+        test = hc.get("test")
+        cmd = None
+        if isinstance(test, list) and test:
+            if test[0] == "CMD-SHELL":
+                cmd = test[1] if len(test) > 1 else None
+            elif test[0] == "CMD":
+                cmd = " ".join(shell_quote(x) for x in test[1:]) or None
+            elif test[0] == "NONE":
+                cmd = None
+        elif isinstance(test, str):
+            cmd = test
+        if hc.get("disable"):
+            cmd = None
+
+        deps = svc.get("depends_on") or {}
+        if isinstance(deps, list):
+            deps = {d: {"condition": "service_started"} for d in deps}
+        elif isinstance(deps, dict):
+            deps = {k: (v if isinstance(v, dict) else {"condition": "service_started"})
+                    for k, v in deps.items()}
+
+        gpu = 0
+        deploy = svc.get("deploy") or {}
+        res = ((deploy.get("resources") or {}).get("reservations") or {})
+        for dev in (res.get("devices") or []):
+            if str(dev.get("driver", "")).lower() in ("nvidia", "amd", "gpu"):
+                try:
+                    gpu += int(dev.get("count") or 1)
+                except (TypeError, ValueError):
+                    gpu += 1
+        if svc.get("runtime") == "nvidia" and not gpu:
+            gpu = 1
+        xincus = svc.get("x-incus") or {}
+        if isinstance(xincus, dict) and xincus.get("gpu"):
+            gpu = max(gpu, int(xincus.get("gpu")) if str(xincus.get("gpu")).isdigit() else 1)
+
+        plan[name] = {"healthcheck": cmd, "deps": deps, "gpu": gpu,
+                      "container_name": svc.get("container_name") or name}
+    return plan
+
+
+def _inst_state(proj: str) -> dict:
+    r = subprocess.run(["incus", "list", "-f", "json", "--project", proj],
+                       capture_output=True, text=True, timeout=60)
+    try:
+        items = json.loads(r.stdout or "[]")
+    except Exception:
+        return {}
+    return {i.get("name"): (i.get("status") or "").lower() for i in items}
+
+
+def _exec_check(proj: str, inst: str, cmd: str, timeout: int = 15) -> bool:
+    try:
+        r = subprocess.run(["incus", "exec", inst, "--project", proj, "--",
+                            "sh", "-c", cmd], capture_output=True, text=True,
+                           timeout=timeout)
+        return r.returncode == 0
+    except subprocess.TimeoutExpired:
+        return False
+
+
+def wait_healthy(proj: str, plan: dict, timeout: int = 300) -> dict:
+    """Ждёт healthcheck зависимостей и поднимает упавших в правильном порядке.
+
+    incus-compose запускает всё сразу и ic-healthd у нас не работает, поэтому
+    зависит от healthcheck сервиса стартует только после успешной проверки.
+    """
+    if not plan:
+        return {}
+    # сервисы выключенных профилей инстансов не имеют — их не ждём
+    present = _inst_state(proj)
+    skipped = [n for n, i in plan.items() if i["container_name"] not in present]
+    if skipped:
+        log(f"  compose: вне профиля — {', '.join(sorted(skipped))}")
+        plan = {n: i for n, i in plan.items() if n not in skipped}
+    if not plan:
+        return {}
+    healthy, deadline = {}, time.time() + timeout
+    hc_seen = {}
+    log(f"  compose: ждём готовности {len(plan)} сервисов")
+    while time.time() < deadline:
+        states = _inst_state(proj)
+        progressed = False
+        for name, info in plan.items():
+            inst = info["container_name"]
+            if healthy.get(name):
+                continue
+            deps_ok = True
+            for dep, depinfo in (info["deps"] or {}).items():
+                cond = (depinfo or {}).get("condition", "service_started")
+                dep_inst = plan.get(dep, {}).get("container_name", dep)
+                if cond == "service_healthy":
+                    if not healthy.get(dep):
+                        deps_ok = False
+                        break
+                elif states.get(dep_inst) != "running":
+                    deps_ok = False
+                    break
+            if not deps_ok:
+                continue
+            running = states.get(inst) == "running"
+            if not running:
+                cfg = subprocess.run(["incus", "config", "show", inst, "--project", proj],
+                                     capture_output=True, text=True, timeout=30)
+                if "lxc.environment.hooks" in cfg.stdout:
+                    subprocess.run(["incus", "config", "unset", inst, "raw.lxc",
+                                    "--project", proj], capture_output=True, timeout=30)
+                rr = subprocess.run(["incus", "start", inst, "--project", proj],
+                                    capture_output=True, text=True, timeout=180)
+                if rr.returncode == 0:
+                    log(f"  {inst}: старт после готовности зависимостей")
+                    progressed = True
+                    running = True
+                else:
+                    continue
+            if info["gpu"]:
+                ensure_gpu_device(proj, inst, info["gpu"])
+            if not info["healthcheck"]:
+                healthy[name] = True
+                progressed = True
+                continue
+            if _exec_check(proj, inst, info["healthcheck"]):
+                healthy[name] = True
+                progressed = True
+                log(f"  {inst}: healthy")
+            else:
+                hc_seen[name] = hc_seen.get(name, 0) + 1
+        if len(healthy) >= len(plan):
+            break
+        if not progressed:
+            time.sleep(2)
+    missing = [n for n in plan if not healthy.get(n)]
+    if missing:
+        log(f"  compose: не дождались готовности: {', '.join(missing)}")
+    return healthy
+
+
+def ensure_gpu_device(proj: str, inst: str, count: int = 1):
+    """Пробрасывает GPU в инстанс: incus config device add gpu gpu."""
+    devs = subprocess.run(["incus", "config", "device", "list", inst, "--project", proj],
+                          capture_output=True, text=True, timeout=30)
+    existing = sum(1 for line in (devs.stdout or "").split("\n")
+                   if line.strip().startswith("gpu"))
+    for i in range(existing, count):
+        dev = "gpu" if i == 0 else f"gpu{i}"
+        r = subprocess.run(["incus", "config", "device", "add", inst, dev, "gpu", "gpu",
+                            "--project", proj], capture_output=True, text=True, timeout=60)
+        if r.returncode == 0:
+            log(f"  {inst}: GPU проброшен ({dev})")
+        else:
+            log(f"  {inst}: GPU не проброшен: {r.stderr.strip()[:120]}")
+
+
 def inject_hosts(proj: str) -> dict:
     """DNS между сервисами стека через /etc/hosts.
 
@@ -1043,6 +1219,12 @@ def prepare_compose(user: str, path: str) -> str:
 
 def run_incus_compose(user: str, args, cwd: str, timeout=TIMEOUT_DEFAULT):
     proj = ensure_project(user)
+    compose_file = None
+    if "-f" in args:
+        try:
+            compose_file = args[args.index("-f") + 1]
+        except IndexError:
+            compose_file = None
     env = dict(os.environ)
     env.setdefault("INCUS_PROJECT", proj)
     cmd = [CONFIG["incus_compose"], "-p", proj] + args
@@ -1064,6 +1246,14 @@ def run_incus_compose(user: str, args, cwd: str, timeout=TIMEOUT_DEFAULT):
                 if not start_stopped(proj):
                     break
                 time.sleep(3)
+            # порядок старта по healthcheck/depends_on и проброс GPU
+            try:
+                plan = compose_plan(compose_file) if compose_file else {}
+                if plan:
+                    wait_healthy(proj, plan,
+                                 timeout=min(600, CONFIG.get("compose_timeout", 1800)))
+            except Exception as e:
+                log(f"  compose: план не применён: {e}")
             ports = collect_ports(proj)
             if ports:
                 publish_into_agent(user, ports)
@@ -1165,6 +1355,33 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self._body()
         try:
+            if self.path == "/exec":
+                name = (body.get("name") or "").strip()
+                cmd = body.get("cmd") or []
+                if not name or not cmd:
+                    return self._json(400, {"error": "нужны name и cmd"})
+                proj = project_for(self.user)
+                inst = resolve_instance(proj, name)
+                args = ["incus", "exec", inst, "--project", proj]
+                if body.get("workdir"):
+                    args += ["--cwd", str(body["workdir"])]
+                if body.get("user"):
+                    args += ["--user", str(body["user"])]
+                for k, v in (body.get("env") or {}).items():
+                    args += ["--env", f"{k}={v}"]
+                args += ["--"] + [str(x) for x in cmd]
+                try:
+                    r = subprocess.run(args, capture_output=True, text=True,
+                                       timeout=int(body.get("timeout") or 600))
+                except subprocess.TimeoutExpired:
+                    return self._json(504, {"code": 124, "stdout": "",
+                                            "stderr": "exec: превышен таймаут\n"})
+                if r.returncode != 0 and "not found" in (r.stderr or "").lower():
+                    return self._json(404, {"code": 1, "stdout": "",
+                                            "stderr": f"Error: No such container: {name}\n"})
+                return self._json(200 if r.returncode == 0 else 500,
+                                  {"code": r.returncode, "stdout": r.stdout[-60000:],
+                                   "stderr": r.stderr[-4000:]})
             if self.path == "/pull":
                 img = (body.get("image") or "").strip()
                 if not img:

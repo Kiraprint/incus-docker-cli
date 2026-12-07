@@ -296,6 +296,31 @@ class TestPorts(ServerCase):
         self.assertNotEqual(code, 409, body)
 
 
+class TestExec(ServerCase):
+    def test_exec_runs_command(self):
+        code, body = self.post("/exec", {"name": "web-1", "cmd": ["true"]})
+        self.assertEqual(code, 200)
+        self.assertEqual(body["code"], 0)
+
+    def test_exec_without_cmd(self):
+        code, _ = self.post("/exec", {"name": "web-1"})
+        self.assertEqual(code, 400)
+
+    def test_exec_missing_container(self):
+        class R:
+            returncode = 1
+            stdout = ""
+            stderr = 'Error: Instance "nope" not found'
+        saved = broker.subprocess.run
+        broker.subprocess.run = lambda *a, **k: R()
+        try:
+            code, body = self.post("/exec", {"name": "nope", "cmd": ["ls"]})
+            self.assertEqual(code, 404)
+            self.assertIn("No such container", body["stderr"])
+        finally:
+            broker.subprocess.run = saved
+
+
 class TestRunConflicts(ServerCase):
     def test_duplicate_name_rejected(self):
         # web-1 есть в фейковом списке инстансов
@@ -336,6 +361,73 @@ class TestHostsAndRestart(ServerCase):
         joined = [" ".join(c) for c in CALLS]
         self.assertTrue(any(c.startswith("incus start db-1") for c in joined),
                         f"db-1 не поднят: {joined}")
+
+
+class TestHealthGating(ServerCase):
+    """api не должен стартовать, пока postgres не прошёл healthcheck."""
+
+    def test_dependent_waits_for_healthy(self):
+        calls = []
+        state = {"postgres": "running", "api": "stopped"}
+        checks = {"postgres": 0}
+
+        def fake_state(proj):
+            return dict(state)
+
+        def fake_check(proj, inst, cmd, timeout=15):
+            calls.append(f"check:{inst}")
+            if inst == "postgres":
+                checks["postgres"] += 1
+                return checks["postgres"] >= 2      # первый раз не готов
+            return True
+
+        def fake_run(args, **kw):
+            a = [str(x) for x in args]
+            calls.append(" ".join(a))
+            if a[:2] == ["incus", "start"]:
+                state[a[2]] = "running"
+            return FakeProc("")
+
+        saved = (broker._inst_state, broker._exec_check, broker.subprocess.run)
+        broker._inst_state = fake_state
+        broker._exec_check = fake_check
+        broker.subprocess.run = fake_run
+        try:
+            plan = {
+                "postgres": {"healthcheck": "pg_isready", "deps": {}, "gpu": 0,
+                             "container_name": "postgres"},
+                "api": {"healthcheck": None, "container_name": "api", "gpu": 0,
+                        "deps": {"postgres": {"condition": "service_healthy"}}},
+            }
+            broker.wait_healthy("user-kir", plan, timeout=30)
+        finally:
+            broker._inst_state, broker._exec_check, broker.subprocess.run = saved
+
+        starts = [c for c in calls if c.startswith("incus start api")]
+        first_ok = next(i for i, c in enumerate(calls) if c == "check:postgres"
+                        and calls[:i + 1].count("check:postgres") == 2)
+        self.assertTrue(starts, "api так и не запущен")
+        self.assertGreater(calls.index(starts[0]), first_ok,
+                           "api стартовал раньше, чем postgres стал healthy")
+
+
+class TestProfiles(ServerCase):
+    def test_missing_profile_services_not_waited(self):
+        import time
+        saved = broker._inst_state
+        broker._inst_state = lambda proj: {"postgres": "running"}
+        try:
+            plan = {"postgres": {"healthcheck": None, "deps": {}, "gpu": 0,
+                                 "container_name": "postgres"},
+                    "ml": {"healthcheck": None, "deps": {}, "gpu": 1,
+                           "container_name": "ml"}}
+            t0 = time.time()
+            healthy = broker.wait_healthy("user-kir", plan, timeout=30)
+            self.assertIn("postgres", healthy)
+            self.assertNotIn("ml", healthy)
+            self.assertLess(time.time() - t0, 5, "ждали сервис выключенного профиля")
+        finally:
+            broker._inst_state = saved
 
 
 class TestComposeArgs(ServerCase):

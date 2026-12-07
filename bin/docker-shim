@@ -48,6 +48,7 @@ Common Commands:
   build     Build an image from a Dockerfile
   pull      Download an image
   logs      Fetch the logs of a container
+  exec      Run a command in a running container
   rm        Remove one or more containers
   ps        List containers
   images    List images
@@ -193,6 +194,44 @@ print(json.dumps({"file": sys.argv[1],
       config) die "docker compose config пока не поддерживается" ;;
       *) die "docker compose: поддерживаются up|down|ps|logs. См. docker --help" ;;
     esac ;;
+  exec)
+    detach=0; envs=""; wd=""; usr=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -d|--detach) detach=1; shift ;;
+        -it|-ti|-i|-t|--interactive|--tty) shift ;;
+        -e|--env) envs="$envs$2
+"; shift 2 ;;
+        -e=*|--env=*) envs="$envs${1#*=}
+"; shift ;;
+        -w|--workdir) wd="$2"; shift 2 ;;
+        -w=*|--workdir=*) wd="${1#*=}"; shift ;;
+        -u|--user) usr="$2"; shift 2 ;;
+        -u=*|--user=*) usr="${1#*=}"; shift ;;
+        --) shift; break ;;
+        -*) shift ;;
+        *) break ;;
+      esac
+    done
+    name="${1:-}"; [ -n "$name" ] || die "docker exec: укажи контейнер"
+    shift || true
+    [ $# -gt 0 ] || die "docker exec: укажи команду"
+    payload=$(DETACH="$detach" WD="$wd" USR="$usr" ENVS="$envs" python3 -c '
+import json, os, sys
+env = {}
+for line in os.environ.get("ENVS", "").split(chr(10)):
+    if not line.strip():
+        continue
+    k, _, v = line.partition("=")
+    env[k] = v
+print(json.dumps({"name": sys.argv[1], "cmd": sys.argv[2:],
+                  "detach": os.environ.get("DETACH") == "1",
+                  "workdir": os.environ.get("WD") or None,
+                  "user": os.environ.get("USR") or None,
+                  "env": env}))' "$name" "$@")
+    resp=$(api POST /exec "$payload") || die "брокер недоступен"
+    printf '%s' "$resp" | print_result
+    exit $? ;;
   run)
     img=""; cname=""; detach=0; rmflag=0; wd=""; entry=""
     ports=(); envs=(); vols=(); cmdargs=()
@@ -321,8 +360,8 @@ print(json.dumps({"tag":sys.argv[1],"context":sys.argv[2],"dockerfile":sys.argv[
     name="${1:-}"; [ -n "$name" ] || die "docker logs: укажи контейнер"
     api GET "/logs?name=$(python3 -c 'import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1]))' "$name")" | print_result
     exit 0 ;;
-  exec|push|login|start|stop|restart|inspect)
-    die "'docker $cmd' не поддерживается. Работает: run, rm, ps, images, compose up|down|ps|logs" ;;
+  push|login|start|stop|restart|inspect)
+    die "'docker $cmd' не поддерживается. Работает: run, rm, ps, images, logs, exec, compose up|down|ps|logs" ;;
   *)
     die "неизвестная команда '$cmd'. См. docker --help" ;;
 esac

@@ -218,6 +218,103 @@ class TestContainerNames(unittest.TestCase):
         self.assertIn("    container_name: api", out)
 
 
+class TestComposePlan(unittest.TestCase):
+    """Разбор compose: healthcheck, зависимости, GPU."""
+
+    def _plan(self, text):
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".yml", delete=False) as f:
+            f.write(text)
+            path = f.name
+        try:
+            return broker.compose_plan(path)
+        finally:
+            os.unlink(path)
+
+    def test_cmd_shell_healthcheck(self):
+        plan = self._plan("""
+services:
+  db:
+    image: postgres
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U x"]
+""")
+        self.assertEqual(plan["db"]["healthcheck"], "pg_isready -U x")
+
+    def test_cmd_healthcheck_becomes_command(self):
+        plan = self._plan("""
+services:
+  r:
+    image: redis
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+""")
+        # CMD → argv, который прогоняется через sh -c: аргументы шёлл-квотируются
+        self.assertEqual(plan["r"]["healthcheck"], "'redis-cli' 'ping'")
+
+    def test_depends_on_conditions(self):
+        plan = self._plan("""
+services:
+  api:
+    image: x
+    depends_on:
+      db:
+        condition: service_healthy
+      r:
+        condition: service_started
+  db:
+    image: y
+  r:
+    image: z
+""")
+        self.assertEqual(plan["api"]["deps"]["db"]["condition"], "service_healthy")
+        self.assertEqual(plan["api"]["deps"]["r"]["condition"], "service_started")
+
+    def test_depends_on_list_form(self):
+        plan = self._plan("""
+services:
+  api:
+    image: x
+    depends_on: [db]
+  db:
+    image: y
+""")
+        self.assertEqual(plan["api"]["deps"]["db"]["condition"], "service_started")
+
+    def test_gpu_from_deploy_reservations(self):
+        plan = self._plan("""
+services:
+  ml:
+    image: x
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+""")
+        self.assertEqual(plan["ml"]["gpu"], 1)
+
+    def test_gpu_from_x_incus(self):
+        plan = self._plan("""
+services:
+  ml:
+    image: x
+    x-incus:
+      gpu: 2
+""")
+        self.assertEqual(plan["ml"]["gpu"], 2)
+
+    def test_no_healthcheck_means_none(self):
+        plan = self._plan("services:\n  a:\n    image: x\n")
+        self.assertIsNone(plan["a"]["healthcheck"])
+        self.assertEqual(plan["a"]["deps"], {})
+
+    def test_broken_yaml_is_survivable(self):
+        self.assertEqual(self._plan("services: [\n"), {})
+
+
 class TestScrub(unittest.TestCase):
     def test_drops_incus_compose_noise(self):
         text = ("ensure instance web-1: done\n"
