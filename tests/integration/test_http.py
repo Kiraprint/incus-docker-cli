@@ -363,6 +363,66 @@ class TestUpPlan(ServerCase):
         self.assertEqual(gpus, [("ml", 1)])
 
 
+class TestExitedTolerated(ServerCase):
+    """Контейнер, завершившийся при старте, — не ошибка (как Exited в docker)."""
+
+    def test_up_failure_with_stopped_instances_is_success(self):
+        saved_run = broker.subprocess.run
+        saved_state = broker._inst_state
+        saved_rc = broker.restart_policy_apply
+        saved_gpu = broker.ensure_gpu_device
+
+        class R:
+            returncode = 1
+            stdout = "start instance quick: error: resource is not running"
+            stderr = ""
+
+        def fake_run(args, **kw):
+            if "incus-compose" in str(args[0]):
+                return R()
+            return FakeProc("")
+
+        broker.subprocess.run = fake_run
+        broker._inst_state = lambda proj: {"quick": "stopped"}
+        broker.restart_policy_apply = lambda proj, plan: []
+        broker.ensure_gpu_device = lambda *a, **k: None
+        try:
+            path = os.path.join(self.tmp, "kir", "compose.yaml")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write("services:\n  quick:\n    image: x\n")
+            code, body = self.post("/compose/up", {"file": "/workspace/compose.yaml"})
+        finally:
+            broker.subprocess.run = saved_run
+            broker._inst_state = saved_state
+            broker.restart_policy_apply = saved_rc
+            broker.ensure_gpu_device = saved_gpu
+        self.assertEqual(code, 200)
+        self.assertEqual(body["stdout"], "")
+
+    def test_up_failure_without_instances_stays_error(self):
+        saved_run = broker.subprocess.run
+        saved_state = broker._inst_state
+
+        class R:
+            returncode = 1
+            stdout = "boom"
+            stderr = ""
+
+        broker.subprocess.run = lambda *a, **k: R() if "incus-compose" in str(a[0]) else FakeProc("")
+        broker._inst_state = lambda proj: {}
+        try:
+            path = os.path.join(self.tmp, "kir", "compose2.yaml")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write("services:\n  quick:\n    image: x\n")
+            code, _ = self.post("/compose/up", {"file": "/workspace/compose2.yaml"})
+        finally:
+            broker.subprocess.run = saved_run
+            broker._inst_state = saved_state
+        self.assertEqual(code, 500)
+
+
 class TestComposeArgs(ServerCase):
     def test_down_does_not_delete_project(self):
         CALLS.clear()

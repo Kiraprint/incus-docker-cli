@@ -1074,6 +1074,17 @@ def run_incus_compose(user: str, args, cwd: str, timeout=TIMEOUT_DEFAULT, plan_f
         ports = collect_ports(proj)
         if ports:
             publish_into_agent(user, ports)
+        # Incus 7.7 считает ошибкой контейнер, завершившийся во время старта
+        # («resource is not running: after a start» / «Invalid PID -1»).
+        # В docker это норма: контейнер просто в состоянии Exited.
+        if code != 0 and plan:
+            states = _inst_state(proj)
+            expected = [i["container_name"] for i in plan.values()]
+            present = [n for n in expected if n in states or f"{n}-1" in states]
+            errors = [n for n in present if states.get(n) == "error"]
+            if len(present) == len(expected) and not errors:
+                log("  up: контейнер завершился при старте — для docker это Exited")
+                code = 0
         if code == 0:
             # не показываем incus-обвязку: агент не должен её видеть
             out = ""
