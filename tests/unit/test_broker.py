@@ -225,7 +225,7 @@ class TestContainerNames(unittest.TestCase):
 
 
 class TestComposePlan(unittest.TestCase):
-    """Разбор compose: healthcheck, зависимости, GPU."""
+    """Разбор compose: container_name, GPU, restart-политика."""
 
     def _plan(self, text):
         import tempfile
@@ -236,56 +236,6 @@ class TestComposePlan(unittest.TestCase):
             return broker.compose_plan(path)
         finally:
             os.unlink(path)
-
-    def test_cmd_shell_healthcheck(self):
-        plan = self._plan("""
-services:
-  db:
-    image: postgres
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U x"]
-""")
-        self.assertEqual(plan["db"]["healthcheck"], "pg_isready -U x")
-
-    def test_cmd_healthcheck_becomes_command(self):
-        plan = self._plan("""
-services:
-  r:
-    image: redis
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-""")
-        # CMD → argv, который прогоняется через sh -c: аргументы шёлл-квотируются
-        self.assertEqual(plan["r"]["healthcheck"], "'redis-cli' 'ping'")
-
-    def test_depends_on_conditions(self):
-        plan = self._plan("""
-services:
-  api:
-    image: x
-    depends_on:
-      db:
-        condition: service_healthy
-      r:
-        condition: service_started
-  db:
-    image: y
-  r:
-    image: z
-""")
-        self.assertEqual(plan["api"]["deps"]["db"]["condition"], "service_healthy")
-        self.assertEqual(plan["api"]["deps"]["r"]["condition"], "service_started")
-
-    def test_depends_on_list_form(self):
-        plan = self._plan("""
-services:
-  api:
-    image: x
-    depends_on: [db]
-  db:
-    image: y
-""")
-        self.assertEqual(plan["api"]["deps"]["db"]["condition"], "service_started")
 
     def test_gpu_from_deploy_reservations(self):
         plan = self._plan("""
@@ -312,10 +262,27 @@ services:
 """)
         self.assertEqual(plan["ml"]["gpu"], 2)
 
-    def test_no_healthcheck_means_none(self):
+    def test_gpu_from_runtime_nvidia(self):
+        plan = self._plan("""
+services:
+  ml:
+    image: x
+    runtime: nvidia
+""")
+        self.assertEqual(plan["ml"]["gpu"], 1)
+
+    def test_restart_policy_parsed(self):
+        plan = self._plan("""
+services:
+  a:
+    image: x
+    restart: unless-stopped
+""")
+        self.assertEqual(plan["a"]["restart"], "unless-stopped")
+
+    def test_container_name_defaults_to_service(self):
         plan = self._plan("services:\n  a:\n    image: x\n")
-        self.assertIsNone(plan["a"]["healthcheck"])
-        self.assertEqual(plan["a"]["deps"], {})
+        self.assertEqual(plan["a"]["container_name"], "a")
 
     def test_broken_yaml_is_survivable(self):
         self.assertEqual(self._plan("services: [\n"), {})
@@ -358,30 +325,63 @@ class TestScrub(unittest.TestCase):
         self.assertEqual(broker.scrub(text), text)
 
 
-class TestFixRawLxcScope(ConfigBase):
-    """fix_raw_lxc считает только инстансы этого стека, иначе чужой работающий
-    стек маскирует ошибку запуска."""
+class TestEnsureHealthd(ConfigBase):
+    def test_no_remote_skips(self):
+        broker.CONFIG["incus_remote"] = None
+        self.assertFalse(broker.ensure_healthd("user-kir"))
 
-    def test_counts_only_requested_names(self):
+    def test_remote_runs_healthd_up(self):
+        calls = []
+
         class R:
-            def __init__(self, out, rc=0):
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        def fake_run(args, **kw):
+            calls.append([str(x) for x in args])
+            return R()
+
+        broker.CONFIG["incus_remote"] = "localhttps"
+        saved = broker.subprocess.run
+        broker.subprocess.run = fake_run
+        try:
+            self.assertTrue(broker.ensure_healthd("user-kir"))
+        finally:
+            broker.subprocess.run = saved
+        self.assertEqual(calls[0][1:4], ["--remote", "localhttps", "-p"])
+        self.assertIn("healthd", calls[0])
+        self.assertIn("up", calls[0])
+
+
+class TestRestartPolicy(ConfigBase):
+    def test_starts_only_stopped_with_policy(self):
+        calls = []
+
+        class R:
+            def __init__(self, out="", rc=0):
                 self.stdout, self.stderr, self.returncode = out, "", rc
 
         def fake_run(args, **kw):
             a = [str(x) for x in args]
-            if "list" in a and "n,s" in a:
-                return R("other,Running\nweb,Stopped\n")
+            calls.append(a)
             if "list" in a:
-                return R("other\nweb\n")
+                return R('{"type":"sync","status":"Success","metadata":[]}')
             return R("")
 
+        plan = {"api": {"container_name": "api", "gpu": 0, "restart": "unless-stopped"},
+                "db": {"container_name": "db", "gpu": 0, "restart": ""}}
+        saved_state = broker._inst_state
+        broker._inst_state = lambda proj: {"api": "stopped", "db": "stopped"}
         saved = broker.subprocess.run
         broker.subprocess.run = fake_run
         try:
-            self.assertEqual(broker.fix_raw_lxc("user-kir", ["web"]), 0)
-            self.assertEqual(broker.fix_raw_lxc("user-kir", ["other"]), 1)
+            started = broker.restart_policy_apply("user-kir", plan)
         finally:
+            broker._inst_state = saved_state
             broker.subprocess.run = saved
+        self.assertEqual(started, ["api"])
+        self.assertFalse(any("start db" in " ".join(c) for c in calls))
 
 
 class TestResolveInstanceName(ConfigBase):

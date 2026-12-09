@@ -55,6 +55,8 @@ DEFAULTS = {
     "pool": "default",
     "network": "agentbr0",
     "incus_compose": "/usr/local/bin/incus-compose",
+    "incus_remote": None,          # HTTPS-remote для ic-healthd/ic-dns
+    "healthd": True,
     "compose_timeout": 1800,
     "project_limits": {"cpu": "4", "memory": "4GiB", "processes": "1000"},
     "users": {},
@@ -204,63 +206,40 @@ def sanitize_path(user: str, path: str) -> str:
     return real
 
 
-def fix_raw_lxc(proj: str, names=None) -> int:
-    """Возвращает число инстансов, которые удалось привести в RUNNING."""
-    """Обход несовместимости incus-compose с LXC 6.
+def ensure_healthd(proj: str):
+    """Поднимает штатный сайдкар ic-healthd (идемпотентно).
 
-    incus-compose добавляет `raw.lxc: lxc.environment.hooks = PATH=...`,
-    считая что LXC >= 7. Наш LXC 6.0.4 отвергает ключ, и инстанс не стартует
-    ("Failed to load config file"). Снимаем ключ и стартуем вручную.
+    Без него incus-compose не умеет depends_on: service_healthy. Нужен
+    HTTPS-remote (core.https_address + доверенный клиентский сертификат),
+    поэтому включается только когда в конфиге задан incus_remote.
     """
-    r = subprocess.run(["incus", "list", "-f", "csv", "-c", "n", "--project", proj],
-                       capture_output=True, text=True, timeout=30)
-    targets = [x for x in r.stdout.split() if x]
-    if names:
-        # только сервисы этого compose-файла: иначе чужой работающий стек
-        # маскирует ошибку запуска (running > 0 → code=0)
-        targets = [x for x in targets if x in set(names)]
-    for inst in targets:
-        cfg = subprocess.run(["incus", "config", "show", inst, "--project", proj],
-                             capture_output=True, text=True, timeout=30)
-        if "lxc.environment.hooks" in cfg.stdout:
-            subprocess.run(["incus", "config", "unset", inst, "raw.lxc",
-                            "--project", proj], capture_output=True, timeout=30)
-            log(f"  {inst}: снят raw.lxc (обход LXC 6)")
-        st = subprocess.run(["incus", "list", inst, "-f", "csv", "-c", "s",
-                             "--project", proj], capture_output=True, text=True, timeout=30)
-        if "RUNNING" not in st.stdout:
-            subprocess.run(["incus", "start", inst, "--project", proj],
-                           capture_output=True, text=True, timeout=120)
-    # проверяем итог
-    r2 = subprocess.run(["incus", "list", "-f", "csv", "-c", "n,s", "--project", proj],
-                        capture_output=True, text=True, timeout=30)
-    running = 0
-    for line in r2.stdout.splitlines():
-        parts = [x.strip() for x in line.split(",")]
-        if len(parts) < 2:
-            continue
-        if names and parts[0] not in set(names):
-            continue
-        if parts[-1].lower() == "running":
-            running += 1
-    return running
-
-
-def service_name(instance_name: str) -> str:
-    """web-1 → web, db-2 → db (docker compose нумерует реплики)."""
-    return re.sub(r"-\d+$", "", instance_name)
+    remote = CONFIG.get("incus_remote")
+    if not remote:
+        log("  healthd: incus_remote не задан — порядок старта без healthcheck")
+        return False
+    cmd = [CONFIG["incus_compose"], "--remote", str(remote), "-p", proj, "healthd", "up"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=300,
+                           env={**os.environ, "INCUS_PROJECT": proj})
+        if r.returncode == 0:
+            log("  healthd: готов")
+            return True
+        log(f"  healthd: не поднялся: {(r.stderr or r.stdout).strip()[:160]}")
+    except subprocess.TimeoutExpired:
+        log("  healthd: таймаут")
+    return False
 
 
 def compose_plan(path: str) -> dict:
-    """Разбирает compose: healthcheck, depends_on и запросы GPU по сервисам.
+    """Разбирает compose: container_name, запросы GPU и restart-политику.
 
-    Возвращает {service: {healthcheck, deps, gpu}}. Пустой dict, если PyYAML
-    недоступен — тогда порядок обеспечивается только повторным стартом.
+    Healthcheck/depends_on больше не парсим: их отрабатывает штатный
+    ic-healthd, а нативная проверка надёжнее нашей.
     """
     try:
-        import yaml  # python3-yaml
+        import yaml
     except ImportError:
-        log("  compose: PyYAML не установлен — healthcheck-гейтинг выключен")
+        log("  compose: PyYAML не установлен — план без GPU/restart")
         return {}
     try:
         with open(path) as f:
@@ -273,31 +252,9 @@ def compose_plan(path: str) -> dict:
     for name, svc in (data.get("services") or {}).items():
         if not isinstance(svc, dict):
             continue
-        hc = svc.get("healthcheck") or {}
-        test = hc.get("test")
-        cmd = None
-        if isinstance(test, list) and test:
-            if test[0] == "CMD-SHELL":
-                cmd = test[1] if len(test) > 1 else None
-            elif test[0] == "CMD":
-                cmd = " ".join(shell_quote(x) for x in test[1:]) or None
-            elif test[0] == "NONE":
-                cmd = None
-        elif isinstance(test, str):
-            cmd = test
-        if hc.get("disable"):
-            cmd = None
-
-        deps = svc.get("depends_on") or {}
-        if isinstance(deps, list):
-            deps = {d: {"condition": "service_started"} for d in deps}
-        elif isinstance(deps, dict):
-            deps = {k: (v if isinstance(v, dict) else {"condition": "service_started"})
-                    for k, v in deps.items()}
-
         gpu = 0
-        deploy = svc.get("deploy") or {}
-        res = ((deploy.get("resources") or {}).get("reservations") or {})
+        res = ((((svc.get("deploy") or {}).get("resources") or {})
+                .get("reservations")) or {})
         for dev in (res.get("devices") or []):
             if str(dev.get("driver", "")).lower() in ("nvidia", "amd", "gpu"):
                 try:
@@ -308,10 +265,13 @@ def compose_plan(path: str) -> dict:
             gpu = 1
         xincus = svc.get("x-incus") or {}
         if isinstance(xincus, dict) and xincus.get("gpu"):
-            gpu = max(gpu, int(xincus.get("gpu")) if str(xincus.get("gpu")).isdigit() else 1)
-
-        plan[name] = {"healthcheck": cmd, "deps": deps, "gpu": gpu,
-                      "container_name": svc.get("container_name") or name}
+            val = xincus.get("gpu")
+            gpu = max(gpu, int(val) if str(val).isdigit() else 1)
+        plan[name] = {
+            "container_name": svc.get("container_name") or name,
+            "gpu": gpu,
+            "restart": str(svc.get("restart") or ""),
+        }
     return plan
 
 
@@ -325,103 +285,30 @@ def _inst_state(proj: str) -> dict:
     return {i.get("name"): (i.get("status") or "").lower() for i in items}
 
 
-def _exec_check(proj: str, inst: str, cmd: str, timeout: int = 15) -> bool:
-    try:
-        r = subprocess.run(["incus", "exec", inst, "--project", proj, "--",
-                            "sh", "-c", cmd], capture_output=True, text=True,
-                           timeout=timeout)
-        return r.returncode == 0
-    except subprocess.TimeoutExpired:
-        return False
+def restart_policy_apply(proj: str, plan: dict) -> list:
+    """Дотягивает сервисы с restart: unless-stopped|always, если они упали.
 
-
-def wait_healthy(proj: str, plan: dict, timeout: int = 300) -> dict:
-    """Ждёт healthcheck зависимостей и поднимает упавших в правильном порядке.
-
-    incus-compose запускает всё сразу и ic-healthd у нас не работает, поэтому
-    зависит от healthcheck сервиса стартует только после успешной проверки.
+    Аналога docker restart-политики в Incus нет, поэтому после `up` один раз
+    поднимаем то, что успело упасть (например, api до готовности postgres).
     """
     if not plan:
-        return {}
-    # сервисы выключенных профилей инстансов не имеют — их не ждём
-    present = _inst_state(proj)
-
-    def actual(info):
-        """Имя инстанса: container_name, либо <service>-1 как делает incus-compose."""
+        return []
+    states = _inst_state(proj)
+    started = []
+    for name, info in plan.items():
+        if info.get("restart") not in ("unless-stopped", "always", "on-failure"):
+            continue
         inst = info["container_name"]
-        if inst in present:
-            return inst
-        alt = f"{inst}-1"
-        return alt if alt in present else None
-
-    for info in plan.values():
-        real = actual(info)
-        if real:
-            info["container_name"] = real
-    skipped = [n for n, i in plan.items() if i["container_name"] not in present]
-    if skipped:
-        log(f"  compose: вне профиля — {', '.join(sorted(skipped))}")
-        plan = {n: i for n, i in plan.items() if n not in skipped}
-    if not plan:
-        return {}
-    healthy, deadline = {}, time.time() + timeout
-    hc_seen = {}
-    log(f"  compose: ждём готовности {len(plan)} сервисов")
-    while time.time() < deadline:
-        states = _inst_state(proj)
-        progressed = False
-        for name, info in plan.items():
-            inst = info["container_name"]
-            if healthy.get(name):
-                continue
-            deps_ok = True
-            for dep, depinfo in (info["deps"] or {}).items():
-                cond = (depinfo or {}).get("condition", "service_started")
-                dep_inst = plan.get(dep, {}).get("container_name", dep)
-                if cond == "service_healthy":
-                    if not healthy.get(dep):
-                        deps_ok = False
-                        break
-                elif states.get(dep_inst) != "running":
-                    deps_ok = False
-                    break
-            if not deps_ok:
-                continue
-            running = states.get(inst) == "running"
-            if not running:
-                cfg = subprocess.run(["incus", "config", "show", inst, "--project", proj],
-                                     capture_output=True, text=True, timeout=30)
-                if "lxc.environment.hooks" in cfg.stdout:
-                    subprocess.run(["incus", "config", "unset", inst, "raw.lxc",
-                                    "--project", proj], capture_output=True, timeout=30)
-                rr = subprocess.run(["incus", "start", inst, "--project", proj],
-                                    capture_output=True, text=True, timeout=180)
-                if rr.returncode == 0:
-                    log(f"  {inst}: старт после готовности зависимостей")
-                    progressed = True
-                    running = True
-                else:
-                    continue
-            if info["gpu"]:
-                ensure_gpu_device(proj, inst, info["gpu"])
-            if not info["healthcheck"]:
-                healthy[name] = True
-                progressed = True
-                continue
-            if _exec_check(proj, inst, info["healthcheck"]):
-                healthy[name] = True
-                progressed = True
-                log(f"  {inst}: healthy")
-            else:
-                hc_seen[name] = hc_seen.get(name, 0) + 1
-        if len(healthy) >= len(plan):
-            break
-        if not progressed:
-            time.sleep(2)
-    missing = [n for n in plan if not healthy.get(n)]
-    if missing:
-        log(f"  compose: не дождались готовности: {', '.join(missing)}")
-    return healthy
+        if inst not in states and f"{inst}-1" in states:
+            inst = f"{inst}-1"
+        if states.get(inst) != "stopped":
+            continue
+        r = subprocess.run(["incus", "start", inst, "--project", proj],
+                           capture_output=True, text=True, timeout=180)
+        if r.returncode == 0:
+            started.append(inst)
+            log(f"  {inst}: поднят по restart-политике")
+    return started
 
 
 def ensure_gpu_device(proj: str, inst: str, count: int = 1):
@@ -440,111 +327,7 @@ def ensure_gpu_device(proj: str, inst: str, count: int = 1):
             log(f"  {inst}: GPU не проброшен: {r.stderr.strip()[:120]}")
 
 
-def inject_hosts(proj: str) -> dict:
-    """DNS между сервисами стека через /etc/hosts.
-
-    Штатный ic-dns не поднимается (несовместимость с LXC 6), поэтому имена
-    сервисов прописываются в hosts каждого инстанса. Важно: файл hosts —
-    bind-mount с хоста, поэтому писать можно и в остановленный инстанс:
-    его приложение получит имена уже при следующем старте.
-    """
-    r = subprocess.run(["incus", "list", "-f", "json", "--project", proj],
-                       capture_output=True, text=True, timeout=60)
-    try:
-        items = json.loads(r.stdout or "[]")
-    except Exception:
-        return {}
-
-    entries, targets = {}, []
-    for it in items:
-        name = it.get("name", "")
-        if not name or name.startswith("ic-"):
-            continue
-        targets.append(name)
-        net = (it.get("state") or {}).get("network") or {}
-        for iface in net.values():
-            for a in (iface.get("addresses") or []):
-                if a.get("family") != "inet":
-                    continue
-                addr = a.get("address", "")
-                if not addr or addr.startswith("127."):
-                    continue
-                entries.setdefault(name, addr)
-
-    if not entries or not targets:
-        return entries
-
-    pool = subprocess.run(["incus", "storage", "get", "default", "source"],
-                          capture_output=True, text=True, timeout=30).stdout.strip()
-    if not pool:
-        log("  hosts: не удалось определить путь пула")
-        return entries
-
-    block = ["# omp-compose-hosts"]
-    for name, ip in sorted(entries.items()):
-        block.append(f"{ip}\t{service_name(name)} {name}")
-    block.append("# end omp-compose-hosts")
-    payload = "\n".join(block)
-
-    written, changed = 0, 0
-    for target in targets:
-        path = os.path.join(pool, "containers", f"{proj}_{target}", "network", "hosts")
-        if not os.path.exists(path):
-            continue
-        try:
-            with open(path) as f:
-                cur = f.read()
-        except OSError:
-            continue
-        base = re.sub(r"# omp-compose-hosts.*?# end omp-compose-hosts\n?",
-                      "", cur, flags=re.S).rstrip("\n")
-        new_text = (base + "\n" if base else "") + payload + "\n"
-        if new_text != cur:
-            try:
-                with open(path, "w") as f:
-                    f.write(new_text)
-                changed += 1
-            except OSError as e:
-                log(f"  hosts: {target}: {e}")
-                continue
-        written += 1
-    log(f"  hosts: {len(entries)} сервисов → {written} инстансов (обновлено {changed})")
-    return entries
-
-
-def start_stopped(proj: str) -> list:
-    """Повторный старт упавших инстансов (аналог restart: unless-stopped)."""
-    r = subprocess.run(["incus", "list", "-f", "json", "--project", proj],
-                       capture_output=True, text=True, timeout=60)
-    try:
-        items = json.loads(r.stdout or "[]")
-    except Exception:
-        return []
-    started = []
-    for it in items:
-        name = it.get("name", "")
-        if not name or name.startswith("ic-"):
-            continue
-        if (it.get("status") or "").lower() == "running":
-            continue
-        # защита: incus-compose мог оставить raw.lxc (несовместим с LXC 6),
-        # из-за которого старт падает с "Failed to load config file"
-        cfg = subprocess.run(["incus", "config", "show", name, "--project", proj],
-                             capture_output=True, text=True, timeout=30)
-        if "lxc.environment.hooks" in cfg.stdout:
-            subprocess.run(["incus", "config", "unset", name, "raw.lxc",
-                            "--project", proj], capture_output=True, timeout=30)
-        rr = subprocess.run(["incus", "start", name, "--project", proj],
-                            capture_output=True, text=True, timeout=180)
-        if rr.returncode == 0:
-            started.append(name)
-            log(f"  {name}: поднят повторно")
-    return started
-
-
-
 DOCKER_LOG = "/var/log/docker.log"
-
 CONSOLE_NOISE = ("can't open /dev/tty", "can't run '/sbin/openrc'",
                  "can't run '/sbin/init'", "Welcome to Alpine")
 
@@ -766,25 +549,6 @@ def publish_into_agent(user: str, host_ports):
         log(f"  хук after_up: {user} порты {host_ports}")
     except Exception as e:
         log(f"  хук after_up упал: {e}")
-
-
-def alias_for(user: str, ref: str) -> str:
-    """Уникальный алиас образа в проекте юзера. docker.io/library/nginx:alpine → nginx-alpine"""
-    clean = re.sub(r"[^a-z0-9._-]", "-", ref.lower())
-    clean = re.sub(r"-+", "-", clean).strip("-")
-    return f"{CONFIG.get('image_prefix', '')}{user}-{clean}"[:120]
-
-
-def set_image_ref(alias: str, proj: str, ref: str):
-    """Запоминаем исходную ссылку, чтобы `docker images` показывал repo:tag."""
-    repo, _, tag = ref.rpartition(":")
-    if not repo or "/" in tag:
-        repo, tag = ref, "latest"
-    for key, val in (("incusdocker.ref", ref),
-                     ("incusdocker.repo", repo.rsplit("/", 1)[-1]),
-                     ("incusdocker.tag", tag)):
-        subprocess.run(["incus", "image", "set-property", alias, key, val,
-                        "--project", proj], capture_output=True, timeout=60)
 
 
 def pull_image(user: str, ref: str):
@@ -1099,7 +863,7 @@ def run_one(user: str, spec: dict):
     with open(fpath, "w") as f:
         f.write("\n".join(lines) + "\n")
 
-    args = ["-f", fpath, "up", "--detach", "--no-dns", "--no-healthd"]
+    args = ["-f", fpath, "up", "--detach", "--no-dns"]
     code, out, err = run_incus_compose(user, args, tmpdir)
     proj = project_for(user)
     ports = collect_ports(proj)
@@ -1289,7 +1053,10 @@ def run_incus_compose(user: str, args, cwd: str, timeout=TIMEOUT_DEFAULT, plan_f
             compose_file = None
     env = dict(os.environ)
     env.setdefault("INCUS_PROJECT", proj)
-    cmd = [CONFIG["incus_compose"], "-p", proj] + args
+    cmd = [CONFIG["incus_compose"]]
+    if CONFIG.get("incus_remote"):
+        cmd += ["--remote", str(CONFIG["incus_remote"])]
+    cmd += ["-p", proj] + args
     log(f"  {user}: {' '.join(cmd)}  (cwd={cwd})")
     try:
         r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
@@ -1297,38 +1064,18 @@ def run_incus_compose(user: str, args, cwd: str, timeout=TIMEOUT_DEFAULT, plan_f
         out, err, code = r.stdout, r.stderr, r.returncode
     except subprocess.TimeoutExpired:
         return 1, "", f"timeout {timeout}s"
-    # после up — обход raw.lxc. args начинается с "-f <file>", поэтому ищем "up" в любом месте
     if "up" in args:
-        # план читаем из исходного файла: в рабочем копии x-incus.gpu вырезан
-        plan = compose_plan(plan_file or compose_file) if (plan_file or compose_file) else {}
-        expected = [i["container_name"] for i in plan.values()] or None
-        running = fix_raw_lxc(proj, expected)
-        if running:
-            # hosts пишем до повторного старта упавших сервисов, иначе api
-            # падает на резолве postgres при первом же запуске
-            for _round in range(3):
-                inject_hosts(proj)
-                if not start_stopped(proj):
-                    break
-                time.sleep(3)
-            # порядок старта по healthcheck/depends_on и проброс GPU
-            try:
-                # план читаем из исходного файла: в рабочей копии x-incus.gpu вырезан
-                src = plan_file or compose_file
-                plan = compose_plan(src) if src else {}
-                if plan:
-                    wait_healthy(proj, plan,
-                                 timeout=min(600, CONFIG.get("compose_timeout", 1800)))
-            except Exception as e:
-                log(f"  compose: план не применён: {e}")
-            ports = collect_ports(proj)
-            if ports:
-                publish_into_agent(user, ports)
-        if running:
-            # incus-compose падает на raw.lxc (LXC 6), но мы подняли инстансы
-            # сами. Для клиента это успех, а следы обхода не показываем —
-            # агент не должен догадываться, что под docker-ши́мом Incus.
-            code = 0
+        src = plan_file or compose_file
+        plan = compose_plan(src) if src else {}
+        restart_policy_apply(proj, plan)
+        for info in plan.values():
+            if info.get("gpu"):
+                ensure_gpu_device(proj, info["container_name"], info["gpu"])
+        ports = collect_ports(proj)
+        if ports:
+            publish_into_agent(user, ports)
+        if code == 0:
+            # не показываем incus-обвязку: агент не должен её видеть
             out = ""
             err = ""
     return code, out, err
@@ -1547,7 +1294,9 @@ class Handler(BaseHTTPRequestHandler):
                         args = ["-f", flat]
                     for pr in body.get("profiles") or []:
                         args += ["--profile", str(pr)]
-                    args += ["up", "--detach", "--no-dns", "--no-healthd"]
+                    if CONFIG.get("healthd"):
+                        ensure_healthd(project_for(self.user))
+                    args += ["up", "--detach", "--no-dns"]
                 elif action == "down":
                     # без --project: incus-compose понимает его как «удалить
                     # проект», а вместе с ним уходят образы юзера

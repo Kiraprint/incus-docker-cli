@@ -329,105 +329,38 @@ class TestRunConflicts(ServerCase):
         self.assertIn("already in use", body["stderr"])
 
 
-class TestHostsAndRestart(ServerCase):
-    """DNS стека: entries пишутся и в остановленные инстансы, а упавшие
-    поднимаются повторно — иначе api падает на резолве postgres."""
+class TestUpPlan(ServerCase):
+    """После up применяются restart-политика и GPU из плана compose."""
 
-    def _hosts(self, inst):
-        with open(os.path.join(POOL, "containers", f"user-kir_{inst}",
-                               "network", "hosts")) as f:
-            return f.read()
-
-    def test_compose_up_writes_hosts_everywhere(self):
+    def _up(self, compose_text):
         path = os.path.join(self.tmp, "kir", "compose.yaml")
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w") as f:
-            f.write("services: {}\n")
-        CALLS.clear()
-        self.post("/compose/up", {"file": "/workspace/compose.yaml"})
-        for inst in ("web-1", "db-1"):
-            text = self._hosts(inst)
-            self.assertIn("# omp-compose-hosts", text, inst)
-            self.assertIn("10.10.10.5", text, inst)
-            self.assertIn("web", text, inst)
+            f.write(compose_text)
+        return self.post("/compose/up", {"file": "/workspace/compose.yaml"})
 
-    def test_stopped_instance_restarted(self):
-        path = os.path.join(self.tmp, "kir", "compose.yaml")
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w") as f:
-            f.write("services: {}\n")
-        CALLS.clear()
-        self.post("/compose/up", {"file": "/workspace/compose.yaml"})
-        joined = [" ".join(c) for c in CALLS]
-        self.assertTrue(any(c.startswith("incus start db-1") for c in joined),
-                        f"db-1 не поднят: {joined}")
-
-
-class TestHealthGating(ServerCase):
-    """api не должен стартовать, пока postgres не прошёл healthcheck."""
-
-    def test_dependent_waits_for_healthy(self):
-        calls = []
-        state = {"postgres": "running", "api": "stopped"}
-        checks = {"postgres": 0}
-
-        def fake_state(proj):
-            return dict(state)
-
-        def fake_check(proj, inst, cmd, timeout=15):
-            calls.append(f"check:{inst}")
-            if inst == "postgres":
-                checks["postgres"] += 1
-                return checks["postgres"] >= 2      # первый раз не готов
-            return True
-
-        def fake_run(args, **kw):
-            a = [str(x) for x in args]
-            calls.append(" ".join(a))
-            if a[:2] == ["incus", "start"]:
-                state[a[2]] = "running"
-            return FakeProc("")
-
-        saved = (broker._inst_state, broker._exec_check, broker.subprocess.run)
-        broker._inst_state = fake_state
-        broker._exec_check = fake_check
-        broker.subprocess.run = fake_run
+    def test_restart_policy_applied(self):
+        seen = {}
+        saved = broker.restart_policy_apply
+        broker.restart_policy_apply = lambda proj, plan: seen.update(plan) or []
         try:
-            plan = {
-                "postgres": {"healthcheck": "pg_isready", "deps": {}, "gpu": 0,
-                             "container_name": "postgres"},
-                "api": {"healthcheck": None, "container_name": "api", "gpu": 0,
-                        "deps": {"postgres": {"condition": "service_healthy"}}},
-            }
-            broker.wait_healthy("user-kir", plan, timeout=30)
+            self._up("services:\n  api:\n    image: x\n    restart: unless-stopped\n")
         finally:
-            broker._inst_state, broker._exec_check, broker.subprocess.run = saved
+            broker.restart_policy_apply = saved
+        self.assertEqual(seen.get("api", {}).get("restart"), "unless-stopped")
 
-        starts = [c for c in calls if c.startswith("incus start api")]
-        first_ok = next(i for i, c in enumerate(calls) if c == "check:postgres"
-                        and calls[:i + 1].count("check:postgres") == 2)
-        self.assertTrue(starts, "api так и не запущен")
-        self.assertGreater(calls.index(starts[0]), first_ok,
-                           "api стартовал раньше, чем postgres стал healthy")
-
-
-class TestProfiles(ServerCase):
-    def test_missing_profile_services_not_waited(self):
-        import time
-        saved = broker._inst_state
-        broker._inst_state = lambda proj: {"postgres": "running"}
+    def test_gpu_device_requested(self):
+        gpus = []
+        saved_r = broker.restart_policy_apply
+        saved_g = broker.ensure_gpu_device
+        broker.restart_policy_apply = lambda proj, plan: []
+        broker.ensure_gpu_device = lambda proj, inst, count=1: gpus.append((inst, count))
         try:
-            plan = {"postgres": {"healthcheck": None, "deps": {}, "gpu": 0,
-                                 "container_name": "postgres"},
-                    "ml": {"healthcheck": None, "deps": {}, "gpu": 1,
-                           "container_name": "ml"}}
-            t0 = time.time()
-            healthy = broker.wait_healthy("user-kir", plan, timeout=30)
-            self.assertIn("postgres", healthy)
-            self.assertNotIn("ml", healthy)
-            self.assertLess(time.time() - t0, 5, "ждали сервис выключенного профиля")
+            self._up("services:\n  ml:\n    image: x\n    x-incus:\n      gpu: 1\n")
         finally:
-            broker._inst_state = saved
+            broker.restart_policy_apply = saved_r
+            broker.ensure_gpu_device = saved_g
+        self.assertEqual(gpus, [("ml", 1)])
 
 
 class TestComposeArgs(ServerCase):
