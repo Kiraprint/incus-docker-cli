@@ -325,6 +325,65 @@ class TestScrub(unittest.TestCase):
         self.assertEqual(broker.scrub(text), text)
 
 
+class TestEmbeddedDns(ConfigBase):
+    """Docker-совместимость: 127.0.0.11 внутри контейнера.
+
+    Образы рассчитывают на embedded DNS Docker (nginx resolver + set $upstream),
+    поэтому брокер поднимает форвардер в netns инстанса отдельным transient-юнитом.
+    """
+
+    def _run(self, ss_output=""):
+        calls = []
+
+        class R:
+            def __init__(self, out="", rc=0):
+                self.stdout, self.stderr, self.returncode = out, "", rc
+
+        def fake(args, **kw):
+            a = [str(x) for x in args]
+            calls.append(a)
+            joined = " ".join(a)
+            if "list" in a and "-f" in a and "json" in a:
+                return R('[{"name":"api","status":"Running"},'
+                         '{"name":"db","status":"Stopped"}]')
+            if a and a[0] == "incus" and len(a) > 1 and a[1] == "query":
+                return R('{"pid": 4242}')
+            if "cat" in a and "/etc/resolv.conf" in joined:
+                return R("nameserver 10.0.0.1\n")
+            if a and a[0] == "nsenter" and "ss" in a:
+                return R(ss_output)
+            return R("")
+
+        saved = broker.subprocess.run
+        broker.subprocess.run = fake
+        try:
+            started = broker.ensure_docker_dns("user-kir")
+        finally:
+            broker.subprocess.run = saved
+        return started, calls
+
+    def test_spawns_forwarders_for_running_instance(self):
+        started, calls = self._run()
+        self.assertEqual(started, 1)
+        runs = [c for c in calls if c and c[0] == "systemd-run"]
+        self.assertTrue(runs, "не созданы transient-юниты")
+        joined = " ".join(" ".join(c) for c in runs)
+        self.assertIn("127.0.0.11", joined)
+        self.assertIn("10.0.0.1:53", joined)
+        self.assertIn("-udp", joined)
+        self.assertIn("-tcp", joined)
+
+    def test_skips_when_already_listening(self):
+        started, calls = self._run(ss_output="UNCONN 0 0 127.0.0.11:53 0.0.0.0:*")
+        self.assertEqual(started, 0)
+        self.assertFalse([c for c in calls if c and c[0] == "systemd-run"])
+
+    def test_skips_stopped_instances(self):
+        started, calls = self._run()
+        runs = " ".join(" ".join(c) for c in calls if c and c[0] == "systemd-run")
+        self.assertNotIn("idc-dns-user-kir-db", runs)
+
+
 class TestEnsureHealthd(ConfigBase):
     def test_no_remote_skips(self):
         broker.CONFIG["incus_remote"] = None

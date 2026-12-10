@@ -592,15 +592,24 @@ def ensure_docker_dns(proj: str, names=None):
         upstream = _upstream_dns(proj, inst)
         if not upstream:
             continue
+        # Форвардер должен жить в отдельном cgroup: systemd гасит остатки
+        # cgroup'а oneshot-сервиса, если запускать socat просто в фоне.
+        unit_base = "idc-dns-" + re.sub(r"[^a-z0-9-]", "-",
+                                        f"{proj}-{inst}".lower())[:60]
         for proto, listen, connect in (
-                ("UDP", "UDP4-LISTEN:53,bind=127.0.0.11,reuseaddr,fork",
+                ("udp", "UDP4-LISTEN:53,bind=127.0.0.11,reuseaddr,fork",
                  f"UDP4:{upstream}:53"),
-                ("TCP", "TCP4-LISTEN:53,bind=127.0.0.11,reuseaddr,fork",
+                ("tcp", "TCP4-LISTEN:53,bind=127.0.0.11,reuseaddr,fork",
                  f"TCP4:{upstream}:53")):
-            subprocess.run(
-                ["nsenter", "-t", str(pid), "-n", "--", "sh", "-c",
-                 f"setsid socat {listen} {connect} >/dev/null 2>&1 &"],
-                capture_output=True, text=True, timeout=20)
+            unit = f"{unit_base}-{proto}"
+            subprocess.run(["systemctl", "reset-failed", unit],
+                           capture_output=True, timeout=15)
+            subprocess.run(["systemd-run", "--collect", "--quiet",
+                            f"--unit={unit}",
+                            f"--description=incus-docker embedded DNS {inst} {proto}",
+                            "/usr/bin/nsenter", "-t", str(pid), "-n", "--",
+                            "/usr/bin/socat", listen, connect],
+                           capture_output=True, text=True, timeout=30)
         started += 1
         log(f"  {inst}: embedded DNS 127.0.0.11 → {upstream}")
     return started
