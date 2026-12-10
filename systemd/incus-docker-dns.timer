@@ -1,0 +1,11 @@
+[Unit]
+Description=incus-docker: периодическая проверка embedded DNS
+
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=60
+AccuracySec=10s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

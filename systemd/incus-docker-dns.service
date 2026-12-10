@@ -1,0 +1,8 @@
+[Unit]
+Description=incus-docker: embedded DNS 127.0.0.11 в инстансах (Docker-совместимость)
+After=incus.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/incus-docker-broker.py --ensure-dns
+Nice=10

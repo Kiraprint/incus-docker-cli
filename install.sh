@@ -26,6 +26,8 @@ need_root() {
 
 need_root
 
+command -v socat >/dev/null || echo "   ВНИМАНИЕ: нужен socat (apt install socat) — embedded DNS 127.0.0.11"
+
 echo "== брокер"
 install -m 0755 "$(dirname "$0")/incus_docker/broker.py" "$PREFIX/bin/incus-docker-broker.py"
 echo "   $PREFIX/bin/incus-docker-broker.py"
@@ -54,8 +56,13 @@ fi
 echo "== systemd"
 install -m 0644 "$(dirname "$0")/systemd/incus-docker-broker.service" \
     /etc/systemd/system/incus-docker-broker.service
+install -m 0644 "$(dirname "$0")/systemd/incus-docker-dns.service" \
+    /etc/systemd/system/incus-docker-dns.service
+install -m 0644 "$(dirname "$0")/systemd/incus-docker-dns.timer" \
+    /etc/systemd/system/incus-docker-dns.timer
 systemctl daemon-reload
 systemctl enable --now incus-docker-broker.service
+systemctl enable --now incus-docker-dns.timer
 sleep 1
 systemctl --no-pager --lines=5 status incus-docker-broker.service | head -8 || true
 

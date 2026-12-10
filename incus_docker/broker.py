@@ -533,6 +533,79 @@ def build_image(user: str, tag: str, ctx: str, dockerfile: str):
     return r.returncode, r.stdout, r.stderr
 
 
+def _instance_pid(proj: str, name: str):
+    """PID контейнера инстанса (None, если не запущен)."""
+    r = subprocess.run(["incus", "query",
+                        f"/1.0/instances/{name}/state?project={proj}"],
+                       capture_output=True, text=True, timeout=30)
+    try:
+        return json.loads(r.stdout or "{}").get("pid")
+    except Exception:
+        return None
+
+
+def _upstream_dns(proj: str, name: str) -> str:
+    """DNS-сервер сети (первый nameserver в resolv.conf инстанса)."""
+    r = subprocess.run(["incus", "exec", name, "--project", proj, "--",
+                        "cat", "/etc/resolv.conf"],
+                       capture_output=True, text=True, timeout=30)
+    for line in (r.stdout or "").split("\n"):
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == "nameserver":
+            return parts[1]
+    return ""
+
+
+def ensure_docker_dns(proj: str, names=None):
+    """Эмулирует embedded DNS Docker на 127.0.0.11 внутри инстансов.
+
+    Docker даёт каждому контейнеру резолвер 127.0.0.11; образы этим пользуются
+    (типичный пример — nginx `resolver 127.0.0.11; set $upstream http://api:8000`).
+    В Incus такого нет, поэтому поднимаем socat-форвардер в netns контейнера:
+    127.0.0.11:53 → DNS сети Incus (он уже умеет имена инстансов/сервисов).
+    Процесс живёт, пока живёт netns; после рестарта контейнера его перезапускает
+    брокер при следующем `up`, а таймер добивает остальные случаи.
+    """
+    r = subprocess.run(["incus", "list", "-f", "json", "--project", proj],
+                       capture_output=True, text=True, timeout=60)
+    try:
+        items = json.loads(r.stdout or "[]")
+    except Exception:
+        return 0
+    started = 0
+    for it in items:
+        inst = it.get("name", "")
+        if not inst or inst.startswith("ic-"):
+            continue
+        if names and inst not in set(names):
+            continue
+        if (it.get("status") or "").lower() != "running":
+            continue
+        pid = _instance_pid(proj, inst)
+        if not pid:
+            continue
+        listening = subprocess.run(
+            ["nsenter", "-t", str(pid), "-n", "ss", "-lun"],
+            capture_output=True, text=True, timeout=20)
+        if "127.0.0.11:53" in (listening.stdout or ""):
+            continue
+        upstream = _upstream_dns(proj, inst)
+        if not upstream:
+            continue
+        for proto, listen, connect in (
+                ("UDP", "UDP4-LISTEN:53,bind=127.0.0.11,reuseaddr,fork",
+                 f"UDP4:{upstream}:53"),
+                ("TCP", "TCP4-LISTEN:53,bind=127.0.0.11,reuseaddr,fork",
+                 f"TCP4:{upstream}:53")):
+            subprocess.run(
+                ["nsenter", "-t", str(pid), "-n", "--", "sh", "-c",
+                 f"setsid socat {listen} {connect} >/dev/null 2>&1 &"],
+                capture_output=True, text=True, timeout=20)
+        started += 1
+        log(f"  {inst}: embedded DNS 127.0.0.11 → {upstream}")
+    return started
+
+
 def publish_into_agent(user: str, host_ports):
     """Хук после публикации портов: установка решает, что с ними делать.
 
@@ -1364,6 +1437,19 @@ def serve(port, user):
     srv.serve_forever()
 
 
+def ensure_dns_for_all():
+    """Режим для таймера: добить forwarder'ы во всех проектах юзеров."""
+    global CONFIG
+    CONFIG = load_config()
+    total = 0
+    for user in set(users_map(CONFIG).values()):
+        try:
+            total += ensure_docker_dns(project_for(user))
+        except Exception as e:
+            log(f"  dns {user}: {e}")
+    return total
+
+
 def main():
     global PORT_USER, CONFIG
     CONFIG = load_config()
@@ -1383,4 +1469,7 @@ def main():
 
 
 if __name__ == "__main__":
+    if "--ensure-dns" in sys.argv:
+        print(f"embedded DNS: инстансов обновлено {ensure_dns_for_all()}")
+        sys.exit(0)
     sys.exit(main())
